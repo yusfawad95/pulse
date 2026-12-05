@@ -802,7 +802,7 @@ function makeWeek(gymDays, pool) {
   return week;
 }
 function defaultReminders(p) {
-  const ms = MEALSETS[p.cuisine || "eg"].filter(m => !m.optional);
+  const ms = p.mode === "team" ? TEAM_MEALS.map(m => ({ name: m.name.split(" · ")[1], time: m.time })) : MEALSETS[p.cuisine || "eg"].filter(m => !m.optional);
   const r = ms.map(m => ({ t: m.time, n: `${m.name}: كُل وعلّم في Pulse`, on: true }));
   ["10:00", "12:00", "14:00", "16:00", "18:00", "20:00"].forEach(t => r.push({ t, n: "اشرب كوباية مية 💧", on: true, k: "water" }));
   const tdays = Object.keys(p.week || {}).filter(d => p.week[d] !== "rest").map(Number);
@@ -835,11 +835,11 @@ function dayNo(ds) { return Math.floor((parseIso(ds) - parseIso(startDate())) / 
 function weekNo(ds) { return Math.max(1, Math.ceil(dayNo(ds) / 7)); }
 function dayRec(ds) { return store.get(sk("d:" + ds), {}); }
 function upd(ds, fn) { const r = dayRec(ds); fn(r); store.set(sk("d:" + ds), r); return r; }
-function dayType(ds) { return (pf().week || {})[parseIso(ds).getDay()] || "rest"; }
+function dayType(ds) { if (isTeam()) return teamDayType(ds); return (pf().week || {})[parseIso(ds).getDay()] || "rest"; }
 function gymIndex(ds) { let n = 0; const st = startDate(); if (ds < st) return 0; for (let d = st; d < ds; d = addDays(d, 1)) if (dayType(d) === "gym") n++; return n; }
-function workoutKey(ds) { const pr = pf().program; if (!pr) return null; const r = dayRec(ds); if (r.wk) return r.wk; return pr.keys[gymIndex(ds) % pr.keys.length]; }
+function workoutKey(ds) { const pr = pf().program; if (!pr) return null; if (isTeam()) return teamGymKey(ds); const r = dayRec(ds); if (r.wk) return r.wk; return pr.keys[gymIndex(ds) % pr.keys.length]; }
 function exList(ds) { const pr = pf().program, k = workoutKey(ds); return (pr && pr.work[k]) || []; }
-function setsFor(id, ds) { if (CORE.includes(id)) return 2; const p = pf(); const w = weekNo(ds); return w <= (p.level === "reg" ? 1 : 2) ? 2 : 3; }
+function setsFor(id, ds) { if (EX[id]?.sets) return EX[id].sets; if (CORE.includes(id)) return 2; const p = pf(); const w = weekNo(ds); return w <= (p.level === "reg" ? 1 : 2) ? 2 : 3; }
 function repsFor(id) { const e = EX[id]; if (e.reps) return e.reps; return LEGS.includes(id) ? "12–15" : "10–12"; }
 function repsTarget(id) { const r = repsFor(id); const m = r.match(/(\d+)\D*(\d+)?/); return m ? Number(m[2] || m[1]) : 12; }
 function cardioMin(ds) { const lv = pf().level; const base = lv === "reg" ? 30 : lv === "back" ? 25 : 20; return Math.min(45, base + 5 * (weekNo(ds) - 1)); }
@@ -853,13 +853,468 @@ function mealset() { return MEALSETS[pf().cuisine || "eg"]; }
 function mealScale() { const base = (pf().cuisine || "eg") === "sa" ? 1900 : 1850; const s = T().kcal / base; return Math.abs(s - 1) < .06 ? 1 : Math.round(s * 10) / 10; }
 function mealOpt(m, rec, dn) { const sel = rec.meals?.[m.id]?.opt; return sel ?? ((Math.max(dn, 1) - 1) % m.opts.length); }
 function eaten(rec, dn) {
-  let k = 0, p = 0; const sc = mealScale();
+  let k = 0, p = 0;
+  if (isTeam()) { const e = eatenTeam(rec); k = e.k; p = e.p; (rec.food || []).concat(rec.extra || []).forEach(x => { k += Number(x.k) || 0; p += Number(x.p) || 0; }); return { k: Math.round(k), p: Math.round(p) }; } const sc = mealScale();
   mealset().forEach(m => { if (rec.meals?.[m.id]?.done) { const o = m.opts[mealOpt(m, rec, dn)]; k += o.k * sc; p += o.p * sc; } });
   (rec.food || []).concat(rec.extra || []).forEach(x => { k += Number(x.k) || 0; p += Number(x.p) || 0; });
   return { k: Math.round(k), p: Math.round(p) };
 }
 function recentFoods() { return store.get(sk("recent"), []); }
 function pushRecent(f) { const r = recentFoods().filter(x => x.n !== f.n); r.unshift(f); store.set(sk("recent"), r.slice(0, 10)); }
+/* ================= Structured coaching plan ("البرنامج المنظم") =================
+   4 gym days (Sat/Sun/Tue/Wed) with Sets · Reps · RPE · Rest · Technique, a separate 4-day fitness plan by heart-rate zones (Sun–Wed),
+   a gram-based diet with numbered alternatives per item, monthly InBody check-ins and a free meal every 14 days. */
+const isTeam = () => pf().mode === "team";
+const TEAM_ORDER = ["D1", "D2", "D3", "D4"];
+const TEAM_NAMES = { D1: "Day 1 · Chest & Back", D2: "Day 2 · Shoulder & Arm", D3: "Day 3 · Legs", D4: "Day 4 · Upper" };
+const TEAM_WEEK = { 6: "gym", 0: "gym", 1: "cardio", 2: "gym", 3: "gym", 4: "rest", 5: "rest" };
+const PROG_TXT = "لما تكمّل أعلى رقم (12) في كل المجموعات وانت لسه عند الـ RPE المكتوب، زوّد أقل وزن متاح المرة الجاية (2.5 كجم للأجهزة، أو الدمبل اللي بعده) وارجع لـ 8 عدات.";
+const START_TXT = "أول مرة: ابدأ بوزن تعمل بيه 12 عدة وتحس إنه فاضل في الخزان 3 عدات. لو عملت أكتر من 12 بسهولة زوّد، ولو موصلتش 8 خفّف.";
+const TEX = {
+  t_dbpress: { en: "Flat Dumbbell Chest Press", ar: "ضغط صدر دمبل على بنش مستوي", fig: "dbbench", sets: 3, rpe: 8, rest: 120, muscles: ["الصدر", "التراي", "قدام الكتف"],
+    steps: ["اقعد على طرف البنش والدمبلز على فخدك، ونام وانت شايلهم عند صدرك.", "لوحين الكتف مضمومين لورا، ورجلك ثابتة على الأرض.", "زق لفوق لحد ما دراعك تتفرد تقريباً، وانزل في 2–3 ثواني لحد مستوى صدرك."],
+    safe: "الكوع بزاوية 45 درجة من جسمك مش مفتوح على الآخر.", back: "ماتقوّسش ضهرك جامد، ورجلك على الأرض.", why: "أساس تمرين الصدر، والدمبل بيدي مدى حركة أحسن وبيوازن الجنبين.",
+    alts: [{ ar: "ضغط صدر بالجهاز", en: "Seated Chest Press", fig: "chestpress", how: "نفس العدات والـ RPE." }, { ar: "ضغط بار على بنش مستوي", en: "Barbell Bench Press", how: "بمساعد أو في Smith Machine." }] },
+  t_tbar: { en: "T-Bar Row Machine", ar: "سحب T-Bar بالجهاز", fig: "row", sets: 4, rpe: 8, rest: 120, muscles: ["نص الضهر", "اللاتس", "الباي"],
+    steps: ["صدرك على المسند لو الجهاز فيه مسند، ورجلك ثابتة.", "اسحب المقابض ناحية بطنك وضم لوحين الكتف.", "ارجع ببطء لحد ما دراعك تتفرد من غير ما ضهرك يتقوّس."],
+    safe: "ضهرك مفرود طول الوقت. ماتشدّش بجسمك.", back: "استخدم النسخة اللي صدرك مسنود فيها.", why: "بيبني سُمك الضهر ويحسّن الوقفة.",
+    alts: [{ ar: "سحب بالجهاز وصدرك مسنود", en: "Chest-supported Row", how: "نفس الفكرة على أي جهاز row." }, { ar: "سحب دمبل بإيد واحدة", en: "One-arm Dumbbell Row", fig: "dbrow", how: "سند على بنش، اسحب للوسط." }] },
+  t_cgrow: { en: "Close-Grip Seated Row", ar: "سحب أرضي مسكة ضيقة", fig: "row", sets: 3, rpe: 8, rest: 120, muscles: ["نص الضهر", "اللاتس"],
+    steps: ["اقعد وصدرك لقدام وضهرك مفرود، والمقبض الضيق (V) في إيدك.", "اسحب لبطنك وضم لوحين الكتف.", "ارجع ببطء من غير ما تميل لقدام."],
+    safe: "ماترجعش بجسمك لورا عشان تسحب وزن أكبر.", back: "جسمك ثابت، الحركة من الدراع والكتف بس.", why: "بيكمّل الضهر من زاوية تانية وبيقوّي العضلات اللي بتشد الكتف لورا.",
+    alts: [{ ar: "سحب أرضي مسكة عادية", en: "Seated Cable Row", fig: "row", how: "أي مقبض متاح." }, { ar: "سحب دمبل بإيد واحدة", en: "One-arm Dumbbell Row", fig: "dbrow", how: "10 لكل إيد." }] },
+  t_hsincline: { en: "Hammer Strength Incline Press", ar: "ضغط صدر عالي بجهاز الهامر", fig: "inclinepress", sets: 3, rpe: 8, rest: 120, muscles: ["أعلى الصدر", "قدام الكتف"],
+    steps: ["ظبط الكرسي بحيث المقابض عند أعلى صدرك.", "ضهرك لازق في المسند، زق لفوق ولقدام.", "ارجع ببطء لحد ما تحس بفرد في الصدر."],
+    safe: "ماتقفلش الكوع على الآخر فوق.", back: "ضهرك لازق.", why: "أعلى الصدر بيدي شكل أحسن للجزء العلوي.",
+    alts: [{ ar: "ضغط صدر عالي بالجهاز", en: "Incline Chest Press", fig: "inclinepress", how: "أي جهاز incline." }, { ar: "ضغط دمبل على بنش مايل", en: "Incline Dumbbell Press", fig: "dbbench", how: "بنش 30 درجة." }] },
+  t_fly: { en: "Chest Fly Machine", ar: "تفتيح صدر بالجهاز (Pec Deck)", sets: 3, rpe: 8, rest: 90, muscles: ["الصدر"],
+    steps: ["ظبط الكرسي بحيث المقابض عند مستوى صدرك.", "كوعك مثني شوية وثابت، ضم إيدك قدامك.", "ارجع ببطء لحد ما تحس بفرد خفيف في الصدر، مش أكتر."],
+    safe: "ماترجعش لورا زيادة عشان الكتف.", back: "ضهرك لازق.", why: "بيعزل الصدر بعد تمارين الضغط من غير ضغط على التراي.",
+    alts: [{ ar: "تفتيح بالكابل", en: "Cable Fly", how: "الكابلين في مستوى الكتف، ضم قدامك." }, { ar: "تفتيح دمبل", en: "Dumbbell Fly", how: "دمبل خفيف على بنش، كوع مثني." }] },
+  t_backext: { en: "Back Extension", ar: "ضهر سفلي على جهاز الـ 45", sets: 3, rpe: 7, rest: 90, muscles: ["أسفل الضهر", "الأرداف", "ورا الفخد"],
+    steps: ["المسند تحت عضمة الحوض، وإيدك على صدرك.", "انزل بضهر مفرود لحد ما تحس بشد في ورا الفخد.", "اطلع لحد ما جسمك يبقى خط مستقيم بس، ماتطلعش أعلى."],
+    safe: "بوزن جسمك الأول. ماتقوّسش ضهرك فوق.", back: "لو بيوجعك وقف وبدّله بـ Bird Dog.", why: "بيقوّي أسفل الضهر والأرداف اللي بيحموا العمود الفقري.",
+    alts: [{ ar: "بيرد دوج", en: "Bird Dog", fig: "birddog", how: "8 لكل جنب واثبت 3 ثواني." }, { ar: "جلوت بريدج", en: "Glute Bridge", fig: "glutebridge", how: "على الأرض، 12 عدة." }] },
+  t_dbshoulder: { en: "Dumbbell Shoulder Press", ar: "ضغط كتف دمبل وانت قاعد", fig: "shoulder", sets: 3, rpe: 8, rest: 120, muscles: ["الكتف", "التراي"],
+    steps: ["بنش بمسند مفرود تقريباً، والدمبلز عند مستوى ودانك.", "زق لفوق وطلّع النفس.", "انزل ببطء لحد مستوى الودن."],
+    safe: "ماتقوّسش ضهرك عشان ترفع.", back: "ضهرك لازق في المسند.", why: "التمرين الأساسي للكتف.",
+    alts: [{ ar: "ضغط كتف بالجهاز", en: "Machine Shoulder Press", fig: "shoulder", how: "نفس العدات." }, { ar: "ضغط كتف سميث", en: "Smith Shoulder Press", how: "وانت قاعد." }] },
+  t_cablecurl: { en: "Cable Biceps Curl", ar: "باي بالكابل", fig: "bicepcurl", sets: 3, rpe: 8, rest: 90, muscles: ["البايسبس"],
+    steps: ["اقف قدام الكابل الواطي بالبار المستقيم.", "كوعك لازق في جنبك، اثني لفوق.", "انزل في 2–3 ثواني."],
+    safe: "ماتهزّش جسمك.", back: "اقف مفرود ورُكبك مرنة.", why: "الكابل بيدي شد ثابت طول الحركة.",
+    alts: [{ ar: "باي بالجهاز", en: "Biceps Curl Machine", fig: "bicepcurl", how: "" }, { ar: "باي دمبل", en: "Dumbbell Curl", fig: "bicepcurl", how: "دراع دراع." }] },
+  t_ohext: { en: "Overhead Triceps Extension (Rope)", ar: "تراي فوق الراس بالحبل", sets: 3, rpe: 8, rest: 90, muscles: ["التراي"],
+    steps: ["ضهرك للكابل والحبل ورا راسك، خطوة لقدام.", "كوعك ثابت جنب راسك، افرد دراعك لقدام ولفوق.", "ارجع ببطء لحد ما تحس بفرد في التراي."],
+    safe: "الكوع ثابت مش بيتفتح.", back: "شد بطنك وماتقوّسش ضهرك.", why: "بيشغّل الرأس الطويلة للتراي، أكبر جزء فيه.",
+    alts: [{ ar: "تراي دمبل فوق الراس", en: "Overhead DB Extension", how: "دمبل واحد بالإيدين وانت قاعد." }, { ar: "تراي بالحبل لتحت", en: "Rope Pushdown", how: "" }] },
+  t_preacher: { en: "Single-arm Preacher DB Curl", ar: "باي دمبل على الـ Preacher بإيد واحدة", fig: "bicepcurl", sets: 3, rpe: 8, rest: 90, muscles: ["البايسبس"],
+    steps: ["دراعك على المسند ووراه لازق.", "اثني لفوق واعصر ثانية.", "انزل ببطء لحد ما يتفرد تقريباً."],
+    safe: "ماتسيبش الدمبل يقع تحت.", back: "اقعد مستريح.", why: "بيعزل البايسبس ومافيش غش.",
+    alts: [{ ar: "باي Preacher بالجهاز", en: "Machine Preacher Curl", how: "" }, { ar: "باي تركيز", en: "Concentration Curl", how: "قاعد وكوعك على فخدك." }] },
+  t_lateral: { en: "Seated DB Lateral Raises", ar: "رفرفة جانبي دمبل وانت قاعد", fig: "lateral", sets: 3, rpe: 8, rest: 90, muscles: ["جنب الكتف"],
+    steps: ["اقعد مفرود والدمبلز جنبك.", "ارفع لجنب لحد مستوى الكتف بكوع مثني شوية.", "انزل في 2–3 ثواني."],
+    safe: "وزن خفيف. ماترفعش أعلى من الكتف.", back: "اقعد مفرود.", why: "بيعرّض الكتف ويدي شكل V.",
+    alts: [{ ar: "رفرفة جانبي بالكابل", en: "Cable Lateral Raise", fig: "lateral", how: "" }, { ar: "رفرفة بالجهاز", en: "Lateral Raise Machine", how: "" }] },
+  t_reardelt: { en: "Rear Delt Fly Machine", ar: "خلفي كتف بالجهاز", sets: 3, rpe: 8, rest: 90, muscles: ["ورا الكتف", "نص الضهر"],
+    steps: ["اقعد وصدرك على المسند، المقابض قدامك.", "افتح إيدك لورا بكوع مثني شوية.", "ارجع ببطء."],
+    safe: "وزن خفيف وتحكم.", back: "صدرك مسنود.", why: "بيوازن الكتف ويحسّن الوقفة وبيحمي الكتف.",
+    alts: [{ ar: "Face Pull بالكابل", en: "Face Pull", how: "الحبل لمستوى وشك." }, { ar: "رفرفة خلفي دمبل", en: "Bent-over Reverse Fly", how: "صدرك على بنش مايل." }] },
+  t_legext: { en: "Leg Extension", ar: "رجل أمامي (فرد رجل)", fig: "legext", sets: 4, rpe: 7, rest: 120, muscles: ["قدام الفخد"], note: "ابدأ والركبة متنية 90 درجة.",
+    steps: ["ظبط المسند ورا ركبتك والوسادة فوق الكاحل.", "ابدأ والركبة 90 درجة، وافرد رجلك.", "انزل في 3 ثواني."],
+    safe: "لو الركبة بتوجع قلل المدى.", back: "اقعد مسنود ومتمسك في المقابض.", why: "تسخين ممتاز للركبة قبل الـ Leg Press، وبيقوّي قدام الفخد.",
+    alts: [{ ar: "طلوع على بنش", en: "Step-ups", fig: "stepup", how: "10 لكل رجل." }, { ar: "سكوات رجل قدام رجل", en: "Split Squat", fig: "lunge", how: "" }] },
+  t_legpress: { en: "Leg Press", ar: "مكبس الرجل", fig: "legpress", sets: 3, rpe: 7, rest: 120, muscles: ["الفخد", "الأرداف"], note: "انزل لحد ما الركبة تبقى 90 درجة.",
+    steps: ["رجلك على البلاطة بعرض كتفك، ضهرك لازق.", "انزل لحد ما الركبة 90 درجة.", "اطلع من غير ما تقفل الركبة."],
+    safe: "ماتنزلش لحد ما ضهرك يتشال من المسند.", back: "أسفل ضهرك لازق طول الحركة.", why: "أكبر حركة للرجل والأرداف وبتحرق كتير.",
+    alts: [{ ar: "هاك سكوات", en: "Hack Squat", how: "نفس المدى." }, { ar: "سكوات دمبل لحد بنش", en: "Goblet Box Squat", fig: "goblet", how: "" }] },
+  t_legcurl: { en: "Seated Leg Curl", ar: "رجل خلفي وانت قاعد", fig: "legcurl", sets: 4, rpe: 7, rest: 120, muscles: ["ورا الفخد"], note: "ارجع لحد زاوية 90 تقريباً.",
+    steps: ["المسند فوق الركبة والوسادة ورا الكعب.", "اثني رجلك لتحت.", "ارجع في 2–3 ثواني."],
+    safe: "حركة آمنة.", back: "النسخة القاعدة أريح للضهر.", why: "ورا الفخد بيحمي الركبة وبيكمّل شكل الرجل.",
+    alts: [{ ar: "رجل خلفي نايم", en: "Lying Leg Curl", how: "" }, { ar: "رجل خلفي بالكابل", en: "Standing Cable Curl", how: "" }] },
+  t_adduction: { en: "Hip Adduction Machine", ar: "ضم الفخد بالجهاز", sets: 3, rpe: 7, rest: 90, muscles: ["الفخد من جوه"],
+    steps: ["اقعد مفرود ورجلك على المساند من بره.", "ضم رجلك لجوه.", "افتح ببطء لحد ما تحس بفرد خفيف."],
+    safe: "ماتفتحش أكتر من اللي مريحك.", back: "ضهرك لازق.", why: "بيقوّي عضلات الفخد من جوه اللي بتثبت الحوض.",
+    alts: [{ ar: "ضم بالكابل", en: "Cable Adduction", how: "حزام الكاحل." }, { ar: "كوبنهاجن بلانك على الركبة", en: "Copenhagen (knee)", how: "سهلة ومن 15 ثانية." }] },
+  t_glutebridge: { en: "Dumbbell Glute Bridge", ar: "رفع حوض بالدمبل على الأرض", fig: "glutebridge", sets: 3, rpe: 7, rest: 90, muscles: ["الأرداف"],
+    steps: ["نايم على ضهرك، رجلك مثنية والدمبل على الحوض.", "ارفع الحوض واعصر الأرداف ثانية فوق.", "انزل ببطء."],
+    safe: "بلاش بعد أكل تقيل مباشرة.", back: "ماتقوّسش ضهرك فوق.", why: "أكتر تمرين بيشغّل الأرداف.",
+    alts: [{ ar: "رفع حوض بالجهاز", en: "Hip Thrust Machine", fig: "hipthrust", how: "" }, { ar: "رفع حوض بالسميث", en: "Smith Hip Thrust", how: "ضهرك على بنش." }] },
+  t_calf: { en: "Calf Press Machine", ar: "سمانة على الجهاز", sets: 4, rpe: 7, rest: 60, muscles: ["السمانة"],
+    steps: ["طرف رجلك على البلاطة والكعب بره.", "اطلع على طرف صوابعك واثبت ثانية.", "انزل لحد ما تحس بفرد."],
+    safe: "حركة كاملة ومن غير تنطيط.", back: "", why: "بتكمّل الرجل وبتساعد في المشي والجري.",
+    alts: [{ ar: "سمانة على الـ Leg Press", en: "Leg Press Calf Raise", how: "" }, { ar: "سمانة واقف", en: "Standing Calf Raise", how: "على سلمة." }] },
+  t_dbincline: { en: "Dumbbell Incline Bench Press", ar: "ضغط دمبل على بنش مايل", fig: "dbbench", sets: 3, rpe: 8, rest: 120, muscles: ["أعلى الصدر", "الكتف"],
+    steps: ["بنش مايل 30 درجة.", "زق الدمبلز لفوق فوق صدرك.", "انزل في 2–3 ثواني."],
+    safe: "الكوع 45 درجة.", back: "رجلك على الأرض.", why: "أعلى الصدر تاني في الأسبوع.",
+    alts: [{ ar: "ضغط صدر عالي بالجهاز", en: "Incline Chest Press", fig: "inclinepress", how: "" }, { ar: "ضغط سميث مايل", en: "Smith Incline Press", how: "" }] },
+  t_widepull: { en: "Wide Grip Lat Pulldown", ar: "سحب عالي مسكة واسعة", fig: "pulldown", sets: 3, rpe: 8, rest: 120, muscles: ["اللاتس", "الباي"],
+    steps: ["مسكة أعرض من كتفك.", "اسحب لأعلى صدرك ونزّل كتافك.", "ارجع ببطء."],
+    safe: "ماترجعش لورا بجسمك.", back: "اقعد مفرود.", why: "بيعرّض الضهر.",
+    alts: [{ ar: "عقلة بالمساعدة", en: "Assisted Pull-up", how: "" }, { ar: "سحب عالي مسكة ضيقة", en: "Close-grip Pulldown", fig: "pulldown", how: "" }] },
+  t_pushdown: { en: "Triceps Pushdown V-Grip", ar: "تراي لتحت بمقبض V", sets: 3, rpe: 8, rest: 90, muscles: ["التراي"],
+    steps: ["اقف قدام الكابل العالي، كوعك جنبك.", "زق لتحت لحد ما دراعك تتفرد.", "ارجع لحد زاوية 90 ببطء."],
+    safe: "الكوع ثابت.", back: "اقف مفرود.", why: "أبسط وأأمن تمرين تراي.",
+    alts: [{ ar: "تراي بالحبل", en: "Rope Pushdown", how: "" }, { ar: "تراي بار مستقيم", en: "Straight-bar Pushdown", how: "" }] },
+  t_inchammer: { en: "Incline Hammer Curl", ar: "باي هامر على بنش مايل", fig: "bicepcurl", sets: 3, rpe: 8, rest: 90, muscles: ["البايسبس", "الساعد"],
+    steps: ["اقعد على بنش مايل 45–60 درجة ودراعك سايب لتحت.", "مسكة هامر (كف قصاد كف)، اثني لفوق.", "انزل ببطء."],
+    safe: "وزن متوسط.", back: "ضهرك لازق.", why: "بيشغّل الباي والساعد من زاوية مفرودة.",
+    alts: [{ ar: "هامر واقف", en: "Standing Hammer Curl", how: "" }, { ar: "هامر بالحبل", en: "Rope Hammer Curl", how: "" }] },
+  t_shrug: { en: "Dumbbell Shrug", ar: "ترابيس دمبل", sets: 3, rpe: 8, rest: 90, muscles: ["الترابيس"],
+    steps: ["اقف والدمبلز جنبك.", "ارفع كتافك لودانك لفوق مستقيم.", "اثبت ثانية وانزل ببطء."],
+    safe: "ماتلفّش الكتف.", back: "اقف مفرود.", why: "بيقوّي الترابيس وبيساعد في الوقفة.",
+    alts: [{ ar: "ترابيس بالسميث", en: "Smith Shrug", how: "" }, { ar: "ترابيس بالجهاز", en: "Machine Shrug", how: "" }] },
+  t_cablelat: { en: "Single-arm Cable Lateral Raise", ar: "رفرفة جانبي كابل بإيد واحدة", fig: "lateral", sets: 3, rpe: 8, rest: 90, muscles: ["جنب الكتف"],
+    steps: ["اقف بجنبك للكابل الواطي والمقبض في الإيد البعيدة.", "ارفع لجنب لمستوى الكتف.", "انزل ببطء. خلّص إيد وبعدين التانية."],
+    safe: "وزن خفيف.", back: "", why: "الكابل بيدي شد في أول الحركة.",
+    alts: [{ ar: "رفرفة دمبل", en: "DB Lateral Raise", fig: "lateral", how: "" }, { ar: "رفرفة بالجهاز", en: "Lateral Raise Machine", how: "" }] },
+  t_wristdown: { en: "Palms-Down Barbell Wrist Curl", ar: "ساعد بار والكف لتحت", sets: 3, rpe: 8, rest: 90, muscles: ["ضهر الساعد"], tech: "Super Set", ss: "t_wristup",
+    steps: ["اقعد وساعدك على فخدك أو بنش، الكف لتحت.", "ارفع البار بالرسغ بس.", "انزل ببطء. وعلى طول روح للتمرين اللي بعده من غير راحة."],
+    safe: "وزن خفيف جداً.", back: "", why: "بيقوّي المسكة والساعد.",
+    alts: [{ ar: "دمبل بدل البار", en: "DB Wrist Curl", how: "" }, { ar: "مسك تقيل (Farmer Hold)", en: "Farmer Hold", how: "30 ثانية." }] },
+  t_wristup: { en: "Palms-Up Barbell Wrist Curl", ar: "ساعد بار والكف لفوق", sets: 3, rpe: 8, rest: 90, muscles: ["جوه الساعد"], tech: "Super Set", ss: "t_wristdown",
+    steps: ["نفس الوضع والكف لفوق.", "اثني الرسغ لفوق.", "انزل ببطء، وبعد كده ارتاح."],
+    safe: "وزن خفيف.", back: "", why: "بيكمّل الساعد والمسكة.",
+    alts: [{ ar: "دمبل بدل البار", en: "DB Wrist Curl", how: "" }, { ar: "مسك تقيل", en: "Farmer Hold", how: "" }] }
+};
+Object.values(TEX).forEach(e => { e.reps = "8–12"; e.tech = e.tech || "—"; });
+Object.assign(EX, TEX);
+const TEAM_WORK = {
+  D1: ["t_dbpress", "t_tbar", "t_cgrow", "t_hsincline", "t_fly", "t_backext"],
+  D2: ["t_dbshoulder", "t_cablecurl", "t_ohext", "t_preacher", "t_lateral", "t_reardelt"],
+  D3: ["t_legext", "t_legpress", "t_legcurl", "t_adduction", "t_glutebridge", "t_calf"],
+  D4: ["t_dbincline", "t_widepull", "t_pushdown", "t_inchammer", "t_shrug", "t_cablelat", "t_wristdown", "t_wristup"]
+};
+function teamProgram() { return { split: "team", keys: TEAM_ORDER.slice(), names: Object.assign({}, TEAM_NAMES), work: JSON.parse(JSON.stringify(TEAM_WORK)) }; }
+function teamStart() { return pf().teamStart || startDate(); }
+/* RPE eases in: first 2 weeks max 7 (back after a break). */
+function rpeFor(id, ds) { const e = EX[id]; if (!e.rpe) return null; const wk = Math.floor((parseIso(ds) - parseIso(teamStart())) / 864e5 / 7) + 1; return wk <= 2 ? Math.min(7, e.rpe) : e.rpe; }
+const fmtRest = s => `${Math.floor(s / 60)}:${pad2(s % 60)}`;
+function satOf(ds) { const d = parseIso(ds); d.setDate(d.getDate() - ((d.getDay() + 1) % 7)); return iso(d); }
+/* Gym: missed day moves to the next day and the order stays (D1→D2→D3→D4). Week resets every Saturday. */
+function teamGymKey(ds) {
+  const r = dayRec(ds); if (r.wk) return r.wk;
+  const p = pf(), ws = satOf(ds), st = teamStart(); let n = 0, sched = 0;
+  for (let d = ws; d <= ds; d = addDays(d, 1)) {
+    const x = d === ds ? r : dayRec(d), isSched = p.week[parseIso(d).getDay()] === "gym";
+    if (d < st) { if (isSched) sched++; continue; }
+    let key = null;
+    if (x.workout?.end || x.workout?.start) key = x.wk || x.wkDone || TEAM_ORDER[Math.min(n, 3)];
+    else if (n < 4 && (isSched || n < sched) && d >= TODAY) key = TEAM_ORDER[n];
+    if (d === ds) return key;
+    if (key) n++;
+    if (isSched) sched++;
+  }
+  return null;
+}
+/* Fitness: Sun–Wed = Day 1–4. A missed day is skipped, except Day 4: it can be made up Thu/Fri; if it's missed the week repeats. */
+const FIT_DOW = { 0: 1, 1: 2, 2: 3, 3: 4 };
+function fitWeekDone(ws) { for (let i = 4; i <= 6; i++) { const d = addDays(ws, i), r = dayRec(d); if (r.session && (i === 4 || fitDayIdx(d) === 4)) return true; } return false; }
+function fitDayIdx(ds) { const dow = parseIso(ds).getDay(); if (FIT_DOW[dow]) return FIT_DOW[dow];
+  if (dow === 4 || dow === 5) { const ws = satOf(ds); if (addDays(ws, 4) >= TODAY || dayRec(addDays(ws, 4)).session) return 0; if (dow === 5 && dayRec(addDays(ws, 5)).session) return 0; return ds >= TODAY || dayRec(ds).session ? 4 : 0; }
+  return 0; }
+function fitWeekNo(ds) { let n = 1; const cur = satOf(TODAY); for (let ws = satOf(teamStart()); ws < satOf(ds); ws = addDays(ws, 7)) { if (ws >= cur || fitWeekDone(ws)) n++; } return n; }
+function fitPlanWeek(n) { return n <= 6 ? n : 5 + ((n - 5) % 2); }
+function teamFit(ds) { if (ds < teamStart()) return null; const di = fitDayIdx(ds); if (!di) return null; const wn = fitWeekNo(ds); return { week: wn, pw: fitPlanWeek(wn), day: di, items: FIT[fitPlanWeek(wn) - 1][di - 1] }; }
+function teamDayType(ds) { if (teamGymKey(ds)) return "gym"; if (teamFit(ds)) return "cardio"; return "rest"; }
+/* Heart-rate zones from age (Tanaka: 208 − 0.7 × age). */
+function maxHR() { const p = pf(); return Number(p.maxHR) || Math.round(208 - .7 * age(p.dob)); }
+const ZONES = [
+  { z: "Z1", n: "Easy · Recovery", lo: .6, hi: .7, sp: "5–7", talk: "نَفَس طبيعي وتقدر تتكلم عادي", c: "#7c93ff" },
+  { z: "Z2", n: "Steady · Endurance", lo: .7, hi: .8, sp: "7–8", talk: "بداية عرق، تقدر تتكلم بجمل كاملة", c: "#38d0ec" },
+  { z: "Z3", n: "Moderate · Tempo", lo: .8, hi: .87, sp: "8–10", talk: "نَفَس مسموع، جمل قصيرة بس", c: "#c8f35a" },
+  { z: "Z4", n: "Hard · Threshold", lo: .87, hi: .93, sp: "10–12", talk: "نهجان، كلمتين بالعافية", c: "#ffb020" },
+  { z: "Z5", n: "Very Hard · VO2 Max", lo: .93, hi: 1, sp: "12–14", talk: "أقصى مجهود، مش هتعرف تتكلم", c: "#ff5d5d" }];
+const zBpm = z => { const m = maxHR(), Z = ZONES[+z[1] - 1]; return `${Math.round(m * Z.lo)}–${Math.round(m * Z.hi)}`; };
+/* Fitness items: c = cardio {m, s sets, t min, z, rt recovery min, rz}, k = core {id, s, r reps | sec}. */
+const FCORE = {
+  deadbug: { en: "Dead Bug", ar: "ديد بج", how: "نايم على ضهرك وأسفل ضهرك لازق في الأرض، افرد دراع ورجل عكسهم ببطء وارجع." },
+  birddog: { en: "Bird Dog", ar: "بيرد دوج", how: "على إيدك وركبك، افرد إيد ورجل عكسهم واثبت 3 ثواني." },
+  bridge: { en: "Glute Bridge", ar: "رفع حوض", how: "نايم على ضهرك، ارفع الحوض واعصر الأرداف ثانية فوق." },
+  march: { en: "Marching Glute Bridge", ar: "رفع حوض مع رفع رجل بالتبادل", how: "اطلع بالحوض واثبت فوق، وارفع رجل رجل من غير ما الحوض يقع." },
+  kick: { en: "Bridge Kick", ar: "رفع حوض برجل واحدة", how: "رجل على الأرض والتانية مفرودة، ارفع الحوض بالرجل اللي على الأرض." },
+  sideplank: { en: "Side Plank (knees)", ar: "بلانك جانبي على الركب", how: "على جنبك وساند على الكوع والركب، جسمك خط مستقيم." }
+};
+const MACH = { ell: "Elliptical", tm: "Treadmill", bike: "Bike" };
+const c_ = (m, s, t, z, rt, rz, note) => ({ c: 1, m, s, t, z, rt: rt || 0, rz: rz || "Z1", note });
+const k_ = (id, s, r, sec) => ({ k: 1, id, s, r, sec });
+const FIT = [
+  [[c_("ell", 1, 15, "Z2")], [k_("march", 3, "10–12"), c_("tm", 1, 20, "Z1", 0, "Z1", "مشي بميل 4–6%")], [k_("deadbug", 3, "10–12"), k_("bridge", 3, "12"), c_("ell", 1, 12, "Z2")], [c_("tm", 1, 20, "Z2", 0, "Z1", "مشي سريع بميل")]],
+  [[c_("ell", 1, 20, "Z2")], [c_("ell", 4, 3, "Z3", 2, "Z1")], [k_("deadbug", 4, "10–12"), k_("kick", 3, "10–12"), c_("tm", 1, 15, "Z1", 0, "Z1", "مشي")], [c_("ell", 1, 25, "Z2")]],
+  [[c_("ell", 1, 25, "Z2")], [c_("ell", 5, 3, "Z3", 2, "Z1")], [k_("march", 4, "12–14"), k_("sideplank", 3, null, 20), c_("tm", 1, 15, "Z1", 0, "Z1", "مشي")], [c_("tm", 1, 30, "Z2", 0, "Z1", "مشي سريع بميل أو جري خفيف")]],
+  [[c_("ell", 1, 20, "Z2")], [k_("deadbug", 3, "10–12"), k_("bridge", 3, "12")], [c_("ell", 3, 3, "Z3", 2, "Z1")], [c_("ell", 1, 20, "Z2", 0, "Z1", "أسبوع أخف عشان الجسم يرتاح")]],
+  [[c_("ell", 1, 30, "Z2")], [c_("tm", 6, 2, "Z4", 2, "Z1")], [k_("march", 4, "12–14"), k_("kick", 4, "10–12"), c_("tm", 1, 15, "Z1", 0, "Z1", "مشي")], [c_("ell", 1, 35, "Z2")]],
+  [[c_("ell", 1, 30, "Z2")], [c_("ell", 4, 4, "Z3", 2, "Z1")], [k_("deadbug", 4, "12"), k_("sideplank", 4, null, 30), c_("tm", 1, 15, "Z1", 0, "Z1", "مشي")], [c_("tm", 1, 40, "Z2", 0, "Z1", "مشي سريع بميل")]]
+];
+function fitItemsFor(f) { const lim = pf().limits || {}; return f.items.map(it => it.k && lim.gut && it.id === "deadbug" ? Object.assign({}, it, { id: "birddog" }) : it); }
+function fitMins(f) { return f.items.reduce((a, it) => a + (it.c ? it.s * it.t + (it.s - 1) * it.rt : it.s * 1.5), 0); }
+function zoneChip(z) { const Z = ZONES[+z[1] - 1]; return `<span class="chip n" style="border-color:${Z.c};color:${Z.c}" dir="ltr">${z} · ${zBpm(z)} bpm</span>`; }
+function fitItemHTML(it) {
+  if (it.c) return `<div class="li"><div class="t"><b dir="ltr" style="text-align:right">${MACH[it.m]}</b><small>${it.s > 1 ? `<span class="n">${it.s}</span> مرات × ` : ""}<span class="n">${it.t}</span> دقيقة في ${it.z}${it.rt ? ` · بعد كل مرة <span class="n">${it.rt}</span> دقيقة ${it.rz}` : ""}${it.note ? ` · ${esc(it.note)}` : ""}</small><div class="row2" style="margin-top:6px">${zoneChip(it.z)}${it.rt ? zoneChip(it.rz) : ""}</div></div></div>`;
+  const c = FCORE[it.id]; return `<div class="li"><div class="t"><b dir="ltr" style="text-align:right">${c.en}</b><small>${c.ar} · <span class="n" dir="ltr">${it.s} × ${it.r ? it.r : it.sec + " ث"}</span> · راحة 1:00</small><small>${esc(c.how)}</small></div></div>`;
+}
+function fitCard(ds, f, withBtn) {
+  const r = dayRec(ds), items = fitItemsFor(f);
+  return `<div class="card"><div class="row2" style="justify-content:space-between"><h3>الفيتنس · Day <span class="n">${f.day}</span></h3><span class="chip">أسبوع <span class="n">${f.week}</span> · حوالي <span class="n">${Math.round(fitMins(f))}</span> د</span></div>
+    ${parseIso(ds).getDay() >= 4 ? `<div class="note">Day 4 مينفعش يتساب. لو ماتعملش الأسبوع ده، الفيتنس هيعيد نفس الأسبوع من الأول.</div>` : ""}
+    ${items.map(fitItemHTML).join("")}
+    ${pf().pool && items.some(it => it.c && it.z === "Z2") ? `<p class="muted" style="font-size:.85rem;margin:8px 0 0">بديل لأي Z2: سباحة هادية بنفس الوقت ونفس النبض.</p>` : ""}
+    ${withBtn ? `<div style="margin-top:12px"><button type="button" class="btn ${r.session ? "" : "primary"} big" data-session="${ds}">${r.session ? "✓ خلصت الفيتنس" : "خلصت الفيتنس"}</button></div>` : ""}</div>`;
+}
+function exRow(id, ds, r) {
+  const e = EX[id], d = setsDone(r, id), n = setsFor(id, ds), rpe = rpeFor(id, ds);
+  return `<button type="button" class="tapli li" data-ex="${id}"><span class="thumb">${figSVG(e.fig, e.en, true)}</span><span class="t"><b dir="ltr" style="text-align:right">${esc(e.en)}</b><small>${esc(e.ar)}</small>
+    <small class="n" dir="ltr" style="text-align:right">Sets ${n} · Reps ${e.reps}${rpe ? ` · RPE ${rpe}` : ""} · Rest ${fmtRest(e.rest)}${e.tech !== "—" ? ` · <b style="color:var(--accent)">${e.tech}</b>` : ""}</small>${e.note ? `<small>${esc(e.note)}</small>` : ""}${lastLine(id) ? `<small>آخر مرة <span class="n">${lastLine(id)}</span></small>` : ""}</span>${d >= n ? `<span class="chip acc">✓</span>` : d ? `<span class="chip n">${d}/${n}</span>` : ""}</button>`;
+}
+function vTrainTeam() {
+  const ds = trainDate, r = dayRec(ds), p = pf(), k = teamGymKey(ds), f = teamFit(ds);
+  let h = `<div class="hello"><h1>التمرين</h1><p>البرنامج المنظم · 4 أيام جيم + فيتنس</p></div>${weekStrip(ds, "tday")}
+    <div class="row2" style="margin:8px 0"><button type="button" class="btn sm" data-open="keys">${ico("info", 16)} مفاتيح البرنامج</button><button type="button" class="btn sm" data-open="sched">الجدول</button><button type="button" class="btn sm" data-open="zones">الـ Zones بتاعتك</button></div>`;
+  h += `<div class="sec-title"><h2>${fmtDate(ds)}</h2></div>`;
+  if (k) {
+    const ex = exList(ds), sched = p.week[parseIso(ds).getDay()] === "gym";
+    h += `<div class="card"><div class="row2" style="justify-content:space-between"><h3 dir="ltr">${esc(TEAM_NAMES[k])}</h3><span class="chip">${ex.length} تمارين</span></div>
+      ${!sched && !r.workout?.end ? `<div class="note info">ده يوم اتأجّل من اللي فات عشان الترتيب يفضل زي ما هو.</div>` : ""}
+      <p class="muted" style="font-size:.85rem;margin:6px 0">الإحماء: 5 دقايق مشاية سرعة متوسطة + إطالات وتسخين للدراع والكتف، وبعدين مجموعة خفيفة من أول تمرين.</p>
+      ${ex.map(id => exRow(id, ds, r)).join("")}
+      <div style="margin-top:12px"><button type="button" class="btn primary big" data-play="${ds}">${ex.some(id => setsDone(r, id)) ? "كمّل التمرين" : "ابدأ التمرين"}</button></div>
+      <div class="row2" style="margin-top:10px"><span class="muted" style="font-size:.86rem">غيّر اليوم:</span>${TEAM_ORDER.map(x => `<button type="button" class="toggle-chip" data-wk="${x}" aria-pressed="${x === k}" dir="ltr">${x.replace("D", "Day ")}</button>`).join("")}</div></div>`;
+  } else h += `<div class="card"><h3>مفيش جيم النهارده</h3><p class="muted" style="margin:0">${parseIso(ds).getDay() === 1 ? "الاتنين راحة من الحديد. فيه فيتنس بس." : "راحة. مشي خفيف 20–30 دقيقة لو قدرت، ونوم كويس."}</p></div>`;
+  if (f) h += fitCard(ds, f, true);
+  if (p.sauna || p.pool) h += `<details class="card"><summary><b>الساونا والجاكوزي</b></summary><ul class="steps-list"><li>بعد التمرين مش قبله، وبعد ما تشرب مية.</li><li>ساونا أو بخار 8–12 دقيقة، وبعدين دش عادي.</li><li>جاكوزي سخن 10 دقايق بالكتير. البارد 1–3 دقايق لو مريحك.</li></ul></details>`;
+  return h;
+}
+function nextUpTeam() {
+  const r = dayRec(TODAY), k = teamGymKey(TODAY), f = teamFit(TODAY), p = pf();
+  let h = "";
+  if (k) { const ex = exList(TODAY), done = !!r.workout?.end;
+    h += `<div class="card hero"><div class="kicker">جيم النهارده${p.time ? ` · <span class="n">${p.time}</span>` : ""}</div><h2 dir="ltr" style="text-align:right">${esc(TEAM_NAMES[k])}</h2><p>${done ? "خلصته 💪 اشرب مية وكُل وجبة بعد التمرين خلال ساعة." : `${ex.length} تمارين · Reps 8–12 · RPE ${rpeFor(ex[0], TODAY)}`}${f ? ` · وبعده فيتنس Day ${f.day}` : ""}</p>
+      ${done ? "" : `<div class="cta"><button type="button" class="btn primary big" data-play="${TODAY}">${ex.some(id => setsDone(r, id)) ? "كمّل التمرين" : "ابدأ التمرين"}</button></div>`}</div>`;
+    if (f) h += fitCard(TODAY, f, true);
+    return h; }
+  if (f) return `<div class="card hero"><div class="kicker">النهارده</div><h2>فيتنس Day ${f.day}</h2><p>حوالي ${Math.round(fitMins(f))} دقيقة. الـ Zones محسوبة على نبضك.</p><div class="cta"><button type="button" class="btn primary big" data-tab="train">افتح التمرين</button></div></div>`;
+  return `<div class="card hero"><div class="kicker">يوم راحة</div><h2>ريّح جسمك النهارده</h2><p>مشي خفيف ونوم كويس. ولو هتلعب كورة أو مجهود عنيف، خليه بعيد عن Day 4 فيتنس بـ3 أيام على الأقل.</p></div>`;
+}
+function keysSheet() {
+  const row = (a, b) => `<div class="li"><div class="t"><b dir="ltr" style="text-align:right">${a}</b><small>${b}</small></div></div>`;
+  return `<h2>مفاتيح البرنامج</h2><div class="card">${row("Sets", "عدد المجموعات لكل تمرين.")}${row("Reps 8–12", "العدات في المجموعة. أي رقم من 8 لـ12. لو موصلتش 8 خفّف، ولو عديت 12 بسهولة زوّد.")}
+    ${row("RPE", "شدة المجموعة من 10. RPE 8 = تقف وفاضل في الخزان عدتين. RPE 7 = فاضل 3. RPE 9 = فاضل عدة واحدة. مش لازم توصل للفشل، والاستشفاء بيبقى أسرع والمفاصل مرتاحة.")}
+    ${row("Rest", "الراحة بين كل مجموعة والتانية. 2:00 = دقيقتين. الأبلكيشن بيعدّها لوحده.")}${row("Super Set", "تمرينين ورا بعض: مجموعة من الأول وعلى طول مجموعة من التاني، وبعدين راحة. الأبلكيشن بيبدّل بينهم لوحده.")}
+    ${row("Progression", PROG_TXT)}${row("أول مرة", START_TXT)}${row("Z1–Z5", "مستوى ضربات القلب في الفيتنس. محسوبة على سنك في صفحة الـ Zones.")}${row("Recovery", "الوقت والـ Zone اللي ترتاح فيهم بين كل مرة والتانية في الـ intervals.")}</div>
+    <div class="card"><h3>قواعد</h3><ul class="steps-list"><li>الإحماء: 5 دقايق مشي سرعة متوسطة + إطالات وتسخين للدراع والكتف.</li><li>الأداء الصح والمدى الكامل الأول، وبعدين الأوزان.</li><li>العدات بهدوء وتركيز. اتفرج على الرسمة قبل أول مرة.</li><li>لتر مية على الأقل أثناء التمرين.</li><li>الجيم: لو فوّت يوم بيترحّل لليوم اللي بعده والترتيب يفضل زي ما هو.</li><li>الفيتنس: اليوم اللي يفوت بيتساب، ما عدا Day 4. لو Day 4 فات الأسبوع بيتعاد.</li><li>لو جهاز مش موجود أو مش قادر تعمل تمرين، دوس عليه وهتلاقي بديلين.</li></ul></div>
+    <button type="button" class="btn big" id="sheet-close">تمام</button>`;
+}
+function schedSheet() {
+  const p = pf(); const order = [6, 0, 1, 2, 3, 4, 5]; const gi = {}; let n = 0; order.forEach(d => { if (p.week[d] === "gym") gi[d] = TEAM_ORDER[n++]; });
+  return `<h2>الجدول</h2><div class="card"><table><thead><tr><th>اليوم</th><th>الجيم</th><th>الفيتنس</th></tr></thead><tbody>${order.map(d => `<tr><td>${DOW_AR[d]}</td><td dir="ltr">${gi[d] ? TEAM_NAMES[gi[d]] : "Rest"}</td><td dir="ltr">${FIT_DOW[d] ? "Day " + FIT_DOW[d] : "Rest"}</td></tr>`).join("")}</tbody></table></div>
+    <p class="muted" style="font-size:.85rem">الفيتنس بعد الحديد في نفس اليوم. الخميس والجمعة راحة، وينفع تعوّض فيهم يوم جيم فاتك أو Day 4 فيتنس.</p><button type="button" class="btn big" id="sheet-close">تمام</button>`;
+}
+function zonesSheet() {
+  const p = pf(); return `<h2>الـ Zones بتاعتك</h2><p class="muted">أقصى نبض محسوب على سنك (${age(p.dob)} سنة): <b class="n">${maxHR()}</b>. لو معاك ساعة أو جهاز الكارديو فيه حساس نبض استخدمه. لو مفيش، استخدم اختبار الكلام.</p>
+    <div class="card">${ZONES.map(Z => `<div class="li"><span class="chip n" style="border-color:${Z.c};color:${Z.c};min-width:44px;justify-content:center">${Z.z}</span><div class="t"><b dir="ltr" style="text-align:right">${Z.n} · <span class="n">${zBpm(Z.z)}</span> bpm</b><small>${Math.round(Z.lo * 100)}–${Math.round(Z.hi * 100)}% · ${Z.talk} · مشاية تقريباً ${Z.sp} كم/س</small></div></div>`).join("")}</div>
+    <label class="muted" style="display:grid;gap:6px;font-size:.88rem">لو عملت اختبار وعرفت أقصى نبض حقيقي، اكتبه هنا<input type="number" inputmode="numeric" data-maxhr value="${esc(p.maxHR || "")}" placeholder="${maxHR()}"></label>
+    <p class="muted" style="font-size:.82rem">سرعة المشاية للتوضيح بس، النبض هو المرجع. لو حسيت بألم في الصدر أو دوخة أو نَفَس مش طبيعي وقف فوراً وكلّم دكتور.</p><button type="button" class="btn big" id="sheet-close">تمام</button>`;
+}
+
+/* ---------- Diet: items in cooked grams, numbered alternatives per item ---------- */
+/* per 100 g: [kcal, protein, carbs, fat, fiber]; ing = [grocery key, raw g per cooked g] */
+const FD = {
+  foul: { n: "فول مدمس بالخلطة المصرية", v: [110, 7.5, 15, 1, 5.5], ing: ["foul", 1] },
+  lentil: { n: "عدس مطبوخ (بصارة أو شوربة تخينة)", v: [116, 9, 20, .4, 7.9], ing: ["lentil", .4] },
+  hummus: { n: "حمص مسلوق", v: [164, 8.9, 27, 2.6, 7.6], ing: ["chickpea", .45] },
+  egg: { n: "بيض مسلوق", v: [143, 12.6, .8, 9.5, 0], each: 50, ing: ["eggs", 1 / 50] },
+  areesh: { n: "جبنة قريش", v: [85, 13, 3.5, 2, 0], ing: ["cottage", 1] },
+  feta: { n: "جبنة فيتا لايت من غير زيوت نباتية", v: [180, 17, 3, 11, 0], ing: ["feta", 1] },
+  baladi: { n: "عيش بلدي 100% قمح كامل", v: [245, 9, 48, 1.5, 6], ing: ["baladi", 1 / 90] },
+  toast: { n: "توست بني", v: [250, 12, 43, 3.5, 6], ing: ["toast", 1] },
+  tortilla: { n: "تورتيلا قمح كامل", v: [300, 9, 48, 8, 5], ing: ["tortilla", 1] },
+  oats: { n: "شوفان (وزن ناشف)", v: [389, 17, 66, 7, 10.6], ing: ["oats", 1] },
+  cucumber: { n: "خيار بالقشر وطماطم", v: [17, .8, 3.6, .2, .9], ing: ["cucumber", .5, "tomato", .5] },
+  oil: { n: "زيت زيتون", v: [884, 0, 0, 100, 0], ing: ["oil", 1.1] },
+  gyog: { n: "زبادي يوناني سادة", v: [59, 10, 3.6, .4, 0], ing: ["gyog", 1 / 170] },
+  yog: { n: "زبادي لايت", v: [56, 5, 7, 1.5, 0], ing: ["yog", 1 / 110] },
+  rayeb: { n: "لبن رايب لايت", v: [42, 3.4, 5, 1, 0], ing: ["milk", 1] },
+  guava: { n: "جوافة", v: [68, 2.6, 14, 1, 5.4], ing: ["guava", 1] },
+  apple: { n: "تفاح", v: [52, .3, 14, .2, 2.4], ing: ["apple", 1 / 150] },
+  orange: { n: "برتقال", v: [47, .9, 12, .1, 2.4], ing: ["orange", 1] },
+  pomeg: { n: "رمان", v: [83, 1.7, 19, 1.2, 4], ing: ["pomeg", 1.6] },
+  mandarin: { n: "يوسفي", v: [53, .8, 13, .3, 1.8], ing: ["mandarin", 1 / 75] },
+  banana: { n: "موز", v: [89, 1.1, 23, .3, 2.6], ing: ["banana", 1 / 100] },
+  almond: { n: "لوز ني غير مملح", v: [579, 21, 22, 50, 12.5], ing: ["nuts", 1] },
+  walnut: { n: "عين جمل", v: [654, 15, 14, 65, 6.7], ing: ["walnut", 1] },
+  peanut: { n: "فول سوداني ني غير مملح", v: [567, 26, 16, 49, 8.5], ing: ["peanut", 1] },
+  cashew: { n: "كاجو ني غير مملح", v: [553, 18, 30, 44, 3.3], ing: ["cashew", 1] },
+  sweetpot: { n: "بطاطا حلوة مشوية", v: [90, 2, 21, .2, 3.3], ing: ["sweetpot", 1.1] },
+  dates: { n: "بلح / تمر مجفف", v: [282, 2.5, 75, .4, 8], ing: ["dates", 1 / 8] },
+  dark: { n: "شوكولاتة دارك 70–85% كاكاو", v: [600, 7.8, 46, 43, 11], ing: ["dark", 1] },
+  pbutter: { n: "زبدة فول سوداني", v: [588, 25, 20, 50, 6], ing: ["pbutter", 1] },
+  chicken: { n: "صدر فراخ مشوي (لحم بس)", v: [165, 31, 0, 3.6, 0], ing: ["chicken", 1.33] },
+  tilapia: { n: "سمك بلطي مشوي", v: [128, 26, 0, 2.7, 0], ing: ["fish", 1.75] },
+  bouri: { n: "سمك بوري مشوي", v: [150, 25, 0, 5, 0], ing: ["fish", 1.75] },
+  beef: { n: "لحم بقري مشوي من غير دهون (أحمر)", v: [190, 29, 0, 8, 0], ing: ["beef", 1.4] },
+  kofta: { n: "كفتة لحم قليلة الدهن مشوية (أحمر)", v: [217, 26, 0, 12, 0], ing: ["mince", 1.3] },
+  tuna: { n: "تونة مية مصفّاة", v: [116, 26, 0, 1, 0], ing: ["tuna", 1 / 120] },
+  rice: { n: "رز بسمتي مسلوق", v: [121, 3.5, 25, .4, .4], ing: ["rice", 1 / 3] },
+  pasta: { n: "مكرونة قمح كامل مطبوخة", v: [149, 6, 30, 1.7, 3.9], ing: ["pasta", .4] },
+  potato: { n: "بطاطس مسلوقة أو مشوية", v: [86, 1.7, 20, .1, 1.8], ing: ["potato", 1.1] },
+  veg: { n: "خضار مطبوخ (كوسة، فاصوليا، بسلة، بروكلي)", v: [40, 2, 7, .5, 3], ing: ["mixveg", 1] },
+  molokhia: { n: "ملوخية خفيفة الزيت", v: [40, 2.5, 4, 1.8, 2], ing: ["molokhia", .7] },
+  salad: { n: "سلطة (طماطم، جزر، فلفل، خيار، خس)", v: [25, 1, 5, .2, 1.6], ing: ["tomato", .3, "cucumber", .3, "carrot", .2, "pepper", .2] }
+};
+const A = (...xs) => xs.map(([k, g]) => ({ k, g }));
+const TEAM_MEALS = [
+  { id: "t_bf", name: "Breakfast · الفطار", time: "07:30", note: "قبل ما تنزل الشغل. الشاي بعد الأكل بساعة عشان الحديد يتمتص.", items: [
+    A(["foul", 150], ["lentil", 150], ["hummus", 100]),
+    A(["egg", 100], ["areesh", 150], ["feta", 60]),
+    A(["baladi", 60], ["toast", 60], ["tortilla", 50]),
+    A(["cucumber", 150]),
+    A(["oil", 5]) ] },
+  { id: "t_snack", name: "Snack · سناك الشغل", time: "12:30", note: "خده معاك الشغل بدل ما تفضل من غير أكل لحد البيت. المكسرات نية غير مملحة.", items: [
+    A(["gyog", 170], ["yog", 220], ["rayeb", 250]),
+    A(["guava", 150], ["apple", 150], ["orange", 180], ["pomeg", 120], ["mandarin", 150]),
+    A(["almond", 20], ["walnut", 15], ["peanut", 20], ["cashew", 20]) ] },
+  { id: "t_pre", name: "Pre-workout · قبل التمرين", time: "18:00", note: "قبل التمرين بـ15–30 دقيقة. في يوم الراحة كُلها كسناك في أي وقت.", items: [
+    A(["banana", 100], ["sweetpot", 100], ["dates", 30]),
+    A(["dark", 15], ["pbutter", 15]) ] },
+  { id: "t_main", name: "Post-workout · الغدا بعد التمرين", time: "20:00", note: "خلال ساعة بعد التمرين. اللحمة الحمرا والمكرونة مرتين في الأسبوع بالكتير.", items: [
+    A(["chicken", 180], ["tilapia", 200], ["bouri", 180], ["beef", 160], ["kofta", 150]),
+    A(["rice", 150], ["pasta", 120], ["potato", 220], ["baladi", 75]),
+    A(["veg", 150], ["molokhia", 200]),
+    A(["salad", 200]),
+    A(["oil", 10]) ] },
+  { id: "t_late", name: "Evening · سناك بالليل", time: "22:30", note: "قبل النوم بساعتين تقريباً. بروتين خفيف يكمّل اليوم.", items: [
+    A(["areesh", 100], ["gyog", 170], ["tuna", 80]),
+    A(["cucumber", 100]) ] }
+];
+const RED = ["beef", "kofta"];
+const TEAM_BASE = (() => { let k = 0; TEAM_MEALS.forEach(m => m.items.forEach(it => { const a = it[0], f = FD[a.k]; k += f.v[0] * a.g / 100; })); return Math.round(k); })();
+function teamScale() { const s = T().kcal / TEAM_BASE; return Math.abs(s - 1) < .04 ? 1 : s; }
+const SCALE_FIXED = ["cucumber", "salad", "veg", "molokhia", "oil", "egg"];
+function itemGrams(m, i, alt) {
+  const ed = pf().tdiet?.[`${m.id}.${i}.${alt}`]; if (ed) return ed;
+  const a = m.items[i][alt]; if (SCALE_FIXED.includes(a.k)) return a.g;
+  const s = teamScale(); const g = a.g * s; return FD[a.k].each ? Math.max(FD[a.k].each, Math.round(g / FD[a.k].each) * FD[a.k].each) : Math.round(g / 5) * 5;
+}
+function itemAlt(rec, m, i) { return rec.tm?.[m.id]?.[i] ?? 0; }
+function macros(k, g) { const v = FD[k].v; return v.map(x => x * g / 100); }
+function mealTotals(rec, m) { const t = [0, 0, 0, 0, 0]; m.items.forEach((it, i) => { const a = itemAlt(rec, m, i), g = itemGrams(m, i, a); macros(it[a].k, g).forEach((x, j) => t[j] += x); }); return t; }
+function dayPlanTotals(rec) { const t = [0, 0, 0, 0, 0]; TEAM_MEALS.forEach(m => mealTotals(rec, m).forEach((x, j) => t[j] += x)); return t; }
+function eatenTeam(rec) { let k = 0, p = 0; TEAM_MEALS.forEach(m => { if (rec.meals?.[m.id]?.done) { const t = mealTotals(rec, m); k += t[0]; p += t[1]; } }); return { k, p }; }
+function gText(k, g) { const f = FD[k]; if (f.each) { const n = Math.round(g / f.each); return `${n} بيض (${g} جم)`; } return `${g} جم`; }
+function redThisWeek(ds) { const ws = satOf(ds); let n = 0; for (let i = 0; i < 7; i++) { const d = addDays(ws, i); if (d === ds) continue; const r = dayRec(d), sel = r.tm?.t_main?.[0]; if (r.meals?.t_main?.done && RED.includes(TEAM_MEALS[3].items[0][sel ?? 0].k)) n++; } return n; }
+function teamMealCard(m, r) {
+  const t = mealTotals(r, m), done = !!r.meals?.[m.id]?.done;
+  return `<div class="card"><div class="li" style="padding:0;border:0"><button type="button" class="check" data-meal-done="${m.id}" aria-pressed="${done}" aria-label="أكلت">${CHECK}</button>
+    <div class="t"><b dir="ltr" style="text-align:right">${esc(m.name)} <small class="muted n" style="display:inline">${m.time}</small></b><small>${esc(m.note)}</small></div></div>
+    ${m.items.map((it, i) => { const a = itemAlt(r, m, i), g = itemGrams(m, i, a), f = FD[it[a].k];
+      return `<div class="li" style="align-items:flex-start"><div class="t"><b style="font-weight:600">${esc(f.n)} <span class="n">(${gText(it[a].k, g)})</span></b>
+        ${it.length > 1 ? `<div class="row2" style="margin-top:6px">${it.map((x, j) => `<button type="button" class="toggle-chip" style="font-size:.78rem;padding:4px 10px" data-talt="${m.id}.${i}.${j}" aria-pressed="${j === a}">${j === 0 ? "الأساسي" : j + ". " + esc(FD[x.k].n.split(" (")[0])}</button>`).join("")}</div>` : ""}</div>
+        <button type="button" class="btn sm ghost" data-tg="${m.id}.${i}.${a}" aria-label="عدّل الكمية">جم</button></div>`; }).join("")}
+    <div class="row2" style="margin-top:8px"><span class="chip n">${Math.round(t[0])} سعر</span><span class="chip blue n">P ${Math.round(t[1])}</span><span class="chip n">C ${Math.round(t[2])}</span><span class="chip n">F ${Math.round(t[3])}</span><span class="chip n">ألياف ${Math.round(t[4])}</span></div></div>`;
+}
+const DIET_RULES = () => { const t = T(); return [
+  "التزم بالوجبات والكميات قد ما تقدر. كل الأوزان بعد الطبخ.",
+  `المية ${(t.water / 1000).toFixed(1)} لتر في اليوم على الأقل، وزوّد لتر في يوم التمرين.`,
+  "النوم 7–8 ساعات. لو بتنام 12:30 حاول تصحى 7:30 بانتظام.",
+  "البهارات الطبيعية مسموحة بكميات بسيطة، وخفف الحار لو معدتك بتتعب.",
+  "زيت الزيتون في الطبخ محسوب من الكمية اللي في النظام.",
+  "ابعد عن الزيوت المهدرجة والسمن الصناعي والصوصات الجاهزة.",
+  "الملح حوالي 5 جم في اليوم (معلقة صغيرة) شاملة اللي في الأكل.",
+  "بيبسي دايت 3 مرات في الأسبوع بالكتير، ولو بيعمل انتفاخ بلاش.",
+  "أعشاب زي الينسون والنعناع مسموحة من غير سكر أو بسكر دايت.",
+  "قهوة أو شاي لحد 3 فناجين، وآخر واحد قبل النوم بـ6 ساعات (يعني قبل 6:30 بالليل).",
+  "السكر الدايت من 3 لـ5 أكياس في اليوم بالكتير.",
+  "تقدر تبدّل بين الفراخ والسمك واللحمة بالكميات اللي في البدائل. اللحمة الحمرا مرتين في الأسبوع بالكتير.",
+  "في يوم زحمة تقدر تدمج وجبتين قريبين، بشرط تكمّل كل سعرات اليوم.",
+  "الوجبة الحرة: وجبة واحدة كل 14 يوم (واحدة بعد الـ InBody الشهري وواحدة في نص الشهر)، وبعدها نكمّل على النظام عادي."]; };
+function vFoodTeam() {
+  const t = T(), r = dayRec(TODAY), e = eatenTeam(r), extra = (r.food || []).concat(r.extra || []).reduce((a, x) => [a[0] + (Number(x.k) || 0), a[1] + (Number(x.p) || 0)], [0, 0]), tot = dayPlanTotals(r);
+  const ek = Math.round(e.k + extra[0]), ep = Math.round(e.p + extra[1]);
+  let h = `<div class="hello"><h1>الأكل</h1><p>النظام بالجرامات · هدفك <span class="n">${t.kcal}</span> سعر · <span class="n">${t.protein}</span> جم بروتين</p></div>
+    <div class="seg" role="tablist"><button type="button" role="tab" data-fv="log" aria-selected="${foodView === "log"}">النهارده</button><button type="button" role="tab" data-fv="shop" aria-selected="${foodView === "shop"}">طلبات السوبر ماركت</button></div>`;
+  if (foodView === "shop") return h + vShop();
+  h += `<div class="card"><div class="kv"><b><span class="n">${ek}</span> / <span class="n">${t.kcal}</span> سعر أكلتهم</b><span class="muted">باقي <span class="n">${Math.max(0, t.kcal - ek)}</span></span></div><div class="bar"><i style="width:${Math.min(100, 100 * ek / t.kcal)}%"></i></div>
+    <div class="kv"><b><span class="n">${ep}</span> / <span class="n">${t.protein}</span> جم بروتين</b></div><div class="bar blue"><i style="width:${Math.min(100, 100 * ep / t.protein)}%"></i></div></div>`;
+  h += `<div class="card"><h3>Analysis · إجمالي النظام النهارده</h3><div class="sum" style="margin:6px 0 0"><div class="stat"><b>${Math.round(tot[0])}</b><span>سعرات</span></div><div class="stat"><b>${Math.round(tot[1])}</b><span>بروتين جم</span></div><div class="stat"><b>${Math.round(tot[2])}</b><span>كارب جم</span></div><div class="stat"><b>${Math.round(tot[3])}</b><span>دهون جم</span></div><div class="stat"><b>${Math.round(tot[4])}</b><span>ألياف جم (الهدف 25–30)</span></div></div>
+    ${teamScale() !== 1 ? `<small class="muted">الكميات متظبطة على هدفك ${t.kcal} سعر.</small>` : ""}</div>`;
+  const red = redThisWeek(TODAY); if (red >= 2) h += `<div class="note">أكلت لحمة حمرا ${red} مرات الأسبوع ده. خلّي الغدا فراخ أو سمك.</div>`;
+  h += TEAM_MEALS.map(m => teamMealCard(m, r)).join("");
+  h += `<div class="card"><label for="fq" style="font-weight:700">أكلت حاجة برا النظام؟</label><input id="fq" type="search" placeholder="اكتب: كشري، شاورما..." value="${esc(foodQuery)}" autocomplete="off" style="margin-top:8px"><div id="fres">${foodResults()}</div></div>`;
+  const logged = (r.food || []); if (logged.length) h += `<div class="card">${logged.map((x, i) => `<div class="li"><div class="t"><b>${esc(x.n)}</b><small><span class="n">${Math.round(x.k)}</span> سعر · <span class="n">${Math.round(x.p)}</span> جم بروتين</small></div><button type="button" class="btn sm ghost" data-delfood="${i}" aria-label="شيل">${ico("x", 16)}</button></div>`).join("")}</div>`;
+  h += `<details class="card"><summary><b>التعليمات</b></summary><ul class="steps-list">${DIET_RULES().map(x => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
+  h += `<details class="card"><summary><b>الأكل برا</b></summary><ul class="steps-list"><li>مشويات: فراخ أو كفتة + سلطة + رغيف واحد.</li><li>كبسة أو مندي: نص كمية الرز والبروتين كامل.</li><li>شاورما: طبق من غير بطاطس، أو ساندوتش واحد.</li><li>مية أو دايت بدل العصير والغازي.</li></ul></details>`;
+  return h;
+}
+function teamGrocery(s) {
+  const tot = {};
+  for (let i = 0; i < s.days; i++) { const ds = addDays(s.from, i), rec = dayRec(ds);
+    TEAM_MEALS.forEach(m => m.items.forEach((it, j) => { const a = itemAlt(rec, m, j), g = itemGrams(m, j, a), ing = FD[it[a].k].ing;
+      for (let q = 0; q < ing.length; q += 2) tot[ing[q]] = (tot[ing[q]] || 0) + g * ing[q + 1] * s.people; })); }
+  return { tot, out: {} };
+}
+Object.assign(ING, {
+  chickpea: { n: "حمص ناشف", cat: "pantry", u: "g" }, feta: { n: "جبنة فيتا لايت", cat: "dairy", u: "g", fresh: 1 }, toast: { n: "توست بني", cat: "bread", u: "g", fresh: 1 },
+  tortilla: { n: "تورتيلا قمح كامل", cat: "bread", u: "g", fresh: 1 }, guava: { n: "جوافة", cat: "fruit", u: "g", fresh: 1 }, orange: { n: "برتقال", cat: "fruit", u: "g", fresh: 1 },
+  pomeg: { n: "رمان (بالقشر)", cat: "fruit", u: "g", fresh: 1 }, walnut: { n: "عين جمل", cat: "pantry", u: "g" }, peanut: { n: "فول سوداني ني", cat: "pantry", u: "g" },
+  cashew: { n: "كاجو ني", cat: "pantry", u: "g" }, sweetpot: { n: "بطاطا حلوة", cat: "veg", u: "g", fresh: 1 }, dark: { n: "شوكولاتة دارك 70–85%", cat: "pantry", u: "g" },
+  pbutter: { n: "زبدة فول سوداني", cat: "pantry", u: "g" }, pasta: { n: "مكرونة قمح كامل", cat: "pantry", u: "g" }, potato: { n: "بطاطس", cat: "veg", u: "g", fresh: 1 },
+  carrot: { n: "جزر", cat: "veg", u: "g", fresh: 1 }
+});
+
+/* ---------- InBody (monthly) + free meal (every 14 days) ---------- */
+const IB_DAYS = 30, FREE_DAYS = 14;
+function inbodies() { return store.get(sk("inbody"), []); }
+function lastFree() { return store.get(sk("free"), null); }
+function ibSuggest(list) {
+  const p = pf(), t = T(), cur = list[list.length - 1], prev = list[list.length - 2]; if (!cur) return null;
+  const w = Number(cur.w) || Number(p.weight), fatKg = cur.fatKg ? Number(cur.fatKg) : cur.fat ? w * Number(cur.fat) / 100 : null;
+  let kcal = t.kcal, protein = t.protein, why = [];
+  if (fatKg) { const lbm = w - fatKg, bmr = 370 + 21.6 * lbm, tdee = bmr * Math.min(1.55, 1.25 + .05 * 4 + .03 * 4);
+    if (!prev) { kcal = Math.round(Math.max(tdee - 500, bmr * 1.1) / 50) * 50; why.push(`على عضلك الصافي ${lbm.toFixed(1)} كجم: الحرق اليومي حوالي ${Math.round(tdee / 50) * 50} سعر، فهنعمل عجز 500 تقريباً.`); }
+    protein = Math.round(Math.min(2.4 * lbm, 2 * w) / 5) * 5; }
+  if (prev) { const days = Math.max(7, (parseIso(cur.d) - parseIso(prev.d)) / 864e5), dw = (Number(cur.w) - Number(prev.w)) * 7 / days, rate = -dw / w * 100;
+    const dm = cur.smm && prev.smm ? Number(cur.smm) - Number(prev.smm) : null, df = cur.fatKg && prev.fatKg ? Number(cur.fatKg) - Number(prev.fatKg) : null;
+    if (rate < .25 && !(df !== null && df < -.8)) { kcal -= 150; why.push(`الوزن نزل ${(-dw).toFixed(2)} كجم في الأسبوع بس، فهنقلل 150 سعر.`); }
+    else if (rate > 1 || (dm !== null && dm < -.7)) { kcal += 150; why.push(rate > 1 ? "النزول أسرع من 1% في الأسبوع، فهنزود 150 سعر عشان نحافظ على العضل." : "العضل نزل، فهنزود 150 سعر ونركز على الحديد والبروتين."); }
+    else why.push("النزول في المعدل الصح (0.25–1% في الأسبوع). هنكمّل زي ما احنا."); }
+  if (!why.length) why.push("مفيش نسبة دهون في القراءة دي، فهنفضل على نفس الأرقام.");
+  kcal = Math.max(kcal, p.sex === "f" ? 1250 : 1500);
+  return { kcal, protein, why };
+}
+function inbodyCard() {
+  const list = inbodies(), last = list[list.length - 1], prev = list[list.length - 2];
+  const due = last ? addDays(last.d, IB_DAYS) : TODAY, left = Math.round((parseIso(due) - parseIso(TODAY)) / 864e5);
+  const lf = lastFree(), fr = lf ? addDays(lf, FREE_DAYS) : null, frLeft = fr ? Math.round((parseIso(fr) - parseIso(TODAY)) / 864e5) : null;
+  const cmp = (k, l, u, good) => { if (!last || last[k] === "" || last[k] == null) return ""; const v = Number(last[k]), d = prev && prev[k] !== "" && prev[k] != null ? v - Number(prev[k]) : null;
+    return `<tr><td>${l}</td><td class="n">${v}${u}</td><td class="n" style="color:${d === null ? "inherit" : (d < 0) === (good === "down") ? "var(--accent)" : "var(--danger)"}">${d === null ? "—" : (d > 0 ? "+" : "") + d.toFixed(1)}</td></tr>`; };
+  let h = `<div class="card"><div class="row2" style="justify-content:space-between"><h3>InBody الشهري</h3><button type="button" class="btn sm primary" data-open="inbody">سجّل InBody</button></div>
+    <p class="muted" style="margin:4px 0 8px;font-size:.88rem">${!last ? "لسه مفيش. اعمل أول InBody الأسبوع ده الصبح على معدة فاضية، وسجّله هنا والأبلكيشن يظبط السعرات والبروتين عليه." : left > 0 ? `الجاي بعد <b class="n">${left}</b> يوم (${fmtDate(due)}).` : "معاد الـ InBody جه. اعمله الصبح على معدة فاضية قبل المية والأكل."}</p>`;
+  if (last) h += `<table><thead><tr><th></th><th>${fmtDate(last.d)}</th><th>الفرق</th></tr></thead><tbody>${cmp("w", "الوزن", " كجم", "down")}${cmp("fat", "نسبة الدهون", "%", "down")}${cmp("fatKg", "كتلة الدهون", " كجم", "down")}${cmp("smm", "العضل SMM", " كجم", "up")}${cmp("visc", "الدهون الحشوية", "", "down")}${cmp("waist", "الوسط", " سم", "down")}</tbody></table>`;
+  if (last && !last.applied) { const s = ibSuggest(list); if (s) h += `<div class="note info" style="margin-top:8px"><b>التعديل المقترح:</b> ${s.kcal} سعر · ${s.protein} جم بروتين.<br>${s.why.map(esc).join("<br>")}<div style="margin-top:8px"><button type="button" class="btn sm primary" id="ib-apply">طبّق على النظام</button></div></div>`; }
+  h += `</div><div class="card"><div class="row2" style="justify-content:space-between"><h3>الوجبة الحرة</h3>${!fr || frLeft <= 0 ? `<button type="button" class="btn sm" id="free-take">أخدتها النهارده</button>` : ""}</div>
+    <p class="muted" style="margin:4px 0 0;font-size:.88rem">${!lf ? "وجبة واحدة حرة كل 14 يوم. أول واحدة بعد أول InBody." : frLeft > 0 ? `آخر واحدة ${fmtDate(lf)}. الجاية بعد <b class="n">${frLeft}</b> يوم.` : "من حقك وجبة حرة واحدة. استمتع بيها وكمّل بعدها على النظام عادي."}</p></div>`;
+  return h;
+}
+function inbodySheet() {
+  const f = [["w", "الوزن (كجم)"], ["fat", "نسبة الدهون %"], ["fatKg", "كتلة الدهون (كجم)"], ["smm", "العضل SMM (كجم)"], ["visc", "الدهون الحشوية (Visceral)"], ["waist", "الوسط عند السرة (سم)"]];
+  return `<h2>سجّل InBody</h2><p class="muted">اكتب اللي في الورقة. لو حاجة مش موجودة سيبها فاضية.</p><div class="grid2">${f.map(([k, l]) => `<label class="muted" style="display:grid;gap:4px;font-size:.82rem">${l}<input type="number" inputmode="decimal" step=".1" id="ib-${k}"></label>`).join("")}</div>
+    <label class="muted" style="display:grid;gap:4px;font-size:.82rem;margin-top:8px">التاريخ<input type="date" id="ib-d" value="${TODAY}"></label><p id="ib-err" class="muted" style="color:var(--danger)"></p>
+    <div class="row2"><button type="button" class="btn primary" id="ib-save">احفظ</button><button type="button" class="btn" id="sheet-close">إلغاء</button></div>`;
+}
+function activateTeam(on) {
+  const p = pf();
+  if (on) { p.prevWeek = p.prevWeek || p.week; p.prevProgram = p.prevProgram || p.program; p.week = Object.assign({}, TEAM_WEEK); p.program = teamProgram(); p.mode = "team"; p.teamStart = p.teamStart || TODAY; }
+  else { p.mode = ""; if (p.prevWeek) p.week = p.prevWeek; p.program = p.prevProgram || buildProgram(p); delete p.prevWeek; delete p.prevProgram; }
+  savePf(p); store.del(sk("rem")); scheduleNotifs();
+}
+function teamSysPrompt() {
+  const r = dayRec(TODAY), k = teamGymKey(TODAY), f = teamFit(TODAY), ib = inbodies(), tot = dayPlanTotals(r);
+  return `\nالبرنامج المنظم: جيم السبت والحد والتلات والأربع (Day 1 Chest & Back، Day 2 Shoulder & Arm، Day 3 Legs، Day 4 Upper)، كل تمرين 3–4 مجموعات × 8–12 عدة عند RPE 7–8 وراحة دقيقتين. اليوم اللي يفوت بيترحّل لليوم اللي بعده.
+فيتنس من الحد للأربع (Day 1–4) بـ Zones نبض: أقصى نبض ${maxHR()}، Z2 = ${zBpm("Z2")}. Day 4 مينفعش يتساب وإلا الأسبوع يتعاد.
+النهارده: ${k ? TEAM_NAMES[k] : "مفيش جيم"}${f ? `، فيتنس Day ${f.day} أسبوع ${f.week}` : ""}.
+النظام الغذائي بالجرامات (وزن بعد الطبخ) 5 وجبات: فطار، سناك الشغل، قبل التمرين، الغدا بعد التمرين، سناك بالليل. إجمالي النهارده ${Math.round(tot[0])} سعر، ${Math.round(tot[1])} بروتين، ${Math.round(tot[4])} ألياف.
+InBody كل شهر${ib.length ? `، آخر واحد ${ib[ib.length - 1].d}: ${JSON.stringify(ib[ib.length - 1])}` : "، لسه ماتعملش"}. وجبة حرة كل 14 يوم.`;
+}
+
 /* ================= Shell ================= */
 const TABS = [{ id: "today", ar: "اليوم" }, { id: "train", ar: "تمرين" }, { id: "coach", ar: "المدرب" }, { id: "food", ar: "أكل" }, { id: "progress", ar: "تقدّمي" }];
 let tab = "today", trainDate = TODAY, foodView = "log", foodQuery = "";
@@ -903,6 +1358,7 @@ function weekStrip(sel, mode) {
 /* ================= Today ================= */
 function greet() { const h = new Date().getHours(); return h < 12 ? "صباح الخير" : h < 18 ? "أهلاً" : "مساء الخير"; }
 function nextUp() {
+  if (isTeam()) return nextUpTeam();
   const t = dayType(TODAY), r = dayRec(TODAY), p = pf();
   if (t === "gym") {
     const k = workoutKey(TODAY), ex = exList(TODAY), done = dayDone(TODAY);
@@ -922,12 +1378,15 @@ function heroDeco() { return ""; }
 function vToday() {
   const p = pf(), t = T(), r = dayRec(TODAY), dn = dayNo(TODAY), e = eaten(r, dn), sc = mealScale();
   let h = `<div class="hello"><h1>${greet()} يا ${esc(p.name)}</h1><p>${fmtDate(TODAY)} · يوم <span class="n">${Math.max(1, dn)}</span> في البرنامج</p></div>`;
+  if (!isTeam() && !store.get(sk("teamAsk"), false)) h += `<div class="card" style="border-color:var(--accent)"><b>البرنامج المنظم الجديد</b><p class="muted" style="margin:4px 0 8px;font-size:.88rem">4 أيام جيم (Day 1–4) بـ Sets و Reps و RPE و Rest، وفيتنس بـ Zones النبض، ونظام أكل بالجرامات وبدائل، وInBody كل شهر.</p><div class="row2"><button type="button" class="btn primary" data-team="1">فعّله</button><button type="button" class="btn ghost" id="team-no">مش دلوقتي</button></div></div>`;
   h += nextUp();
   h += `<div class="rings">${ring(e.k, t.kcal, "var(--kcal)", "سعرات", "", 'data-tab="food"')}${ring(e.p, t.protein, "var(--prot)", "بروتين", "جم", 'data-tab="food"')}${ring(+((r.water || 0) / 1000).toFixed(2), +(t.water / 1000).toFixed(2), "var(--water)", "مية", "لتر", 'data-water="250" aria-label="اشرب كوباية مية"')}</div>
     <div class="row2" style="margin-top:10px"><button type="button" class="btn sm" data-water="250">${ico("drop", 16)} + كوباية</button><button type="button" class="btn sm" data-water="500">+ نص لتر</button><button type="button" class="btn sm ghost" data-water="-250">− كوباية</button></div>`;
-  const ms = mealset(); const next = ms.find(m => !r.meals?.[m.id]?.done && !m.optional);
+  const ms = mealset(); const next = isTeam() ? null : ms.find(m => !r.meals?.[m.id]?.done && !m.optional);
   h += `<div class="sec-title"><h2>الوجبة الجاية</h2><button type="button" class="link" data-tab="food">كل الأكل</button></div>`;
-  if (next) { const o = next.opts[mealOpt(next, r, dn)];
+  const tn = isTeam() ? TEAM_MEALS.find(m => !r.meals?.[m.id]?.done) : null;
+  if (isTeam()) h += tn ? (() => { const t = mealTotals(r, tn); return `<div class="card"><div class="li" style="padding:0"><button type="button" class="check" data-meal-done="${tn.id}" aria-pressed="false" aria-label="أكلت">${CHECK}</button><div class="t"><b>${esc(tn.name.split(" · ")[1])} <small class="muted n" style="display:inline">${tn.time}</small></b><small>${tn.items.map((it, i) => { const a = itemAlt(r, tn, i); return esc(FD[it[a].k].n.split(" (")[0]) + " " + gText(it[a].k, itemGrams(tn, i, a)); }).join(" + ")}</small></div><span class="chip n">${Math.round(t[0])}</span></div></div>`; })() : `<div class="card"><b>خلصت وجبات النهارده ✓</b></div>`;
+  else if (next) { const o = next.opts[mealOpt(next, r, dn)];
     h += `<div class="card"><div class="li" style="padding:0"><button type="button" class="check" data-meal-done="${next.id}" aria-pressed="false" aria-label="أكلت">${CHECK}</button><div class="t"><b>${esc(next.name)} <small class="muted n" style="display:inline">${next.time}</small></b><small>${esc(o.n)}</small></div><span class="chip n">${Math.round(o.k * sc)}</span></div>${sc !== 1 ? `<small class="muted">الكميات × ${sc} على قد سعراتك</small>` : ""}</div>`; }
   else h += `<div class="card"><b>خلصت وجبات النهارده ✓</b><p class="muted" style="margin:4px 0 0">لو جعت، زبادي أو خضار.</p></div>`;
   h += `<div class="grid2"><button type="button" class="pick" data-open="addfood"><b>${ico("plus", 18)} سجّل أكل</b><span>أي حاجة أكلتها برا البرنامج</span></button><button type="button" class="pick" data-open="weigh"><b>⚖ وزنك</b><span>${r.log?.weight ? `<span class="n">${r.log.weight}</span> كجم النهارده` : "سجّله الصبح"}</span></button></div>`;
@@ -943,6 +1402,7 @@ function vToday() {
 function lastKg(id) { return store.get(sk("kg:" + id), ""); }
 function lastLine(id) { const l = store.get(sk("last:" + id), null); return l ? `${l.kg} كجم × ${l.r}` : ""; }
 function vTrain() {
+  if (isTeam()) return vTrainTeam();
   const ds = trainDate, t = dayType(ds), r = dayRec(ds), p = pf();
   let h = `<div class="hello"><h1>التمرين</h1><p>أسبوع <span class="n">${weekNo(TODAY)}</span> · ${Object.values(p.week).filter(x => x === "gym").length} أيام جيم</p></div>${weekStrip(ds, "tday")}`;
   h += `<div class="sec-title"><h2>${fmtDate(ds)}</h2><span class="chip">${ico(DAY_TYPES[t].icon, 14)} ${DAY_TYPES[t].ar}</span></div>`;
@@ -966,9 +1426,9 @@ function vTrain() {
 function exSheet(id) {
   const e = EX[id];
   return `<h2 dir="ltr" style="text-align:right">${esc(e.en)}</h2><p class="muted" style="margin:-6px 0 10px">${esc(e.ar)} · ${e.muscles.map(esc).join("، ")}</p>${figSVG(e.fig, e.en)}
-    <div class="row2" style="margin:10px 0"><span class="chip n" dir="ltr">${repsFor(id)} reps</span><span class="chip">راحة ${e.rest} ث</span></div>
+    ${e.sets ? `<div class="row2" style="margin:10px 0" dir="ltr"><span class="chip n">Sets ${e.sets}</span><span class="chip n">Reps ${e.reps}</span>${e.rpe ? `<span class="chip n">RPE ${rpeFor(id, trainDate)}</span>` : ""}<span class="chip n">Rest ${fmtRest(e.rest)}</span>${e.tech !== "—" ? `<span class="chip acc">${e.tech}</span>` : ""}</div>${e.note ? `<div class="note info">${esc(e.note)}</div>` : ""}` : `<div class="row2" style="margin:10px 0"><span class="chip n" dir="ltr">${repsFor(id)} reps</span><span class="chip">راحة ${e.rest} ث</span></div>`}
     <h3>إزاي</h3><ol class="steps-list">${e.steps.map(s => `<li>${esc(s)}</li>`).join("")}</ol>
-    <p><b>ليه؟</b> ${esc(e.why)}</p><div class="note">${esc(e.safe)}${pf().limits?.back && e.back ? `<br><b>للضهر:</b> ${esc(e.back)}` : ""}</div>
+    <p><b>ليه؟</b> ${esc(e.why)}</p>${e.sets ? `<p><b>الوزن:</b> ${esc(START_TXT)}</p><p><b>التقدم:</b> ${esc(PROG_TXT)}</p>` : ""}<div class="note">${esc(e.safe)}${pf().limits?.back && e.back ? `<br><b>للضهر:</b> ${esc(e.back)}` : ""}</div>
     <h3 style="margin-top:14px">الجهاز مش موجود أو مشغول؟</h3>${e.alts.map(a => `<div class="card" style="margin:8px 0"><b dir="ltr">${esc(a.en)}</b> <small class="muted">${esc(a.ar)}</small>${a.fig ? `<div style="margin:8px 0">${figSVG(a.fig, a.en, true)}</div>` : ""}<small>${esc(a.how)}</small></div>`).join("")}`;
 }
 /* ================= Workout player ================= */
@@ -980,7 +1440,7 @@ function openPlayer(ds) {
   const ex = exList(ds), r = dayRec(ds);
   let i = ex.findIndex(id => setsDone(r, id) < setsFor(id, ds)); if (i < 0) i = 0;
   PL = { ds, ex, i, phase: (pf().limits?.back && r.painBefore === undefined) ? "pain0" : "work", how: false, alt: false };
-  if (!r.workout?.start) upd(ds, x => { x.workout = Object.assign(x.workout || {}, { start: Date.now() }); });
+  if (!r.workout?.start) { const wk = workoutKey(ds); upd(ds, x => { x.workout = Object.assign(x.workout || {}, { start: Date.now() }); if (isTeam()) x.wkDone = wk; }); }
   loadEx(); awake(true); drawPlayer();
 }
 function loadEx() { const id = PL.ex[PL.i]; const kg = Number(lastKg(id)) || 0; PL.kg = kg; PL.reps = repsTarget(id); PL.how = false; PL.alt = false; }
@@ -1008,7 +1468,7 @@ function drawPlayer() {
   } else {
     const done = d >= n;
     body = `${figSVG(e.fig, e.en)}<div class="pname"><h2>${esc(e.en)}</h2><p>${esc(e.ar)} · ${e.muscles.map(esc).join("، ")}</p></div>
-      <div class="sets">${Array.from({ length: n }, (_, k) => `<i class="${k < d ? "on" : k === d ? "cur" : ""}"></i>`).join("")}</div>
+      ${e.sets ? `<p class="n" dir="ltr" style="text-align:center;margin:0 0 6px;color:var(--muted);font-size:.9rem">Reps ${e.reps}${rpeFor(id, ds) ? ` · RPE ${rpeFor(id, ds)}` : ""} · Rest ${fmtRest(e.rest)}${e.tech !== "—" ? ` · <b style="color:var(--accent)">${e.tech}</b>` : ""}</p>${e.note ? `<p class="muted" style="text-align:center;margin:0 0 6px;font-size:.85rem">${esc(e.note)}</p>` : ""}` : ""}<div class="sets">${Array.from({ length: n }, (_, k) => `<i class="${k < d ? "on" : k === d ? "cur" : ""}"></i>`).join("")}</div>
       ${done ? `<div class="note info" style="text-align:center">خلصت التمرين ده ✓</div>` : `
       <div style="display:grid;gap:10px"><div class="stepper"><button type="button" data-kg="-2.5" aria-label="أقل">−</button><div class="val"><input id="pl-kg" type="number" inputmode="decimal" step="0.5" value="${PL.kg}" aria-label="الوزن كجم"><small>كجم</small></div><button type="button" data-kg="2.5" aria-label="أكتر">+</button></div>
       <div class="stepper"><button type="button" data-rp="-1" aria-label="أقل">−</button><div class="val"><input id="pl-reps" type="number" inputmode="numeric" value="${PL.reps}" aria-label="التكرار"><small>تكرار · الهدف <span dir="ltr">${repsFor(id)}</span></small></div><button type="button" data-rp="1" aria-label="أكتر">+</button></div></div>
@@ -1040,6 +1500,11 @@ function completeSet() {
   const n = setsFor(id, ds), d = setsDone(rec, id);
   const allDone = PL.ex.every(x => setsDone(rec, x) >= setsFor(x, ds));
   if (allDone) { finishWorkout(); return; }
+  const ss = EX[id].ss, pj = ss ? PL.ex.indexOf(ss) : -1;
+  if (pj >= 0) { const dp = setsDone(rec, ss);
+    if (dp < d && dp < setsFor(ss, ds)) { PL.i = pj; loadEx(); drawPlayer(); toast("Super Set: على طول من غير راحة"); return; }
+    const first = Math.min(PL.i, pj), fid = PL.ex[first];
+    if (setsDone(rec, fid) < setsFor(fid, ds)) { PL.after = first; PL.nextLabel = `${EX[fid].en} · مجموعة ${setsDone(rec, fid) + 1}`; PL.restEnd = Date.now() + EX[id].rest * 1000; PL.restLen = EX[id].rest; PL.phase = "rest"; drawPlayer(); return; } }
   if (d >= n) { let j = PL.ex.findIndex((x, k) => k > PL.i && setsDone(rec, x) < setsFor(x, ds)); if (j < 0) j = PL.ex.findIndex(x => setsDone(rec, x) < setsFor(x, ds)); PL.after = j; PL.nextLabel = EX[PL.ex[j]].en; }
   else { PL.after = PL.i; PL.nextLabel = `مجموعة ${d + 1} من ${n}`; }
   PL.restEnd = Date.now() + EX[id].rest * 1000; PL.restLen = EX[id].rest; PL.phase = "rest"; drawPlayer();
@@ -1065,6 +1530,7 @@ function finishWorkout() {
 }
 /* ================= Food ================= */
 function vFood() {
+  if (isTeam()) return vFoodTeam();
   const t = T(), r = dayRec(TODAY), dn = dayNo(TODAY), e = eaten(r, dn), sc = mealScale();
   let h = `<div class="hello"><h1>الأكل</h1><p>هدفك <span class="n">${t.kcal}</span> سعر · <span class="n">${t.protein}</span> جم بروتين</p></div>
     <div class="seg" role="tablist"><button type="button" role="tab" data-fv="log" aria-selected="${foodView === "log"}">النهارده</button><button type="button" role="tab" data-fv="shop" aria-selected="${foodView === "shop"}">طلبات السوبر ماركت</button></div>`;
@@ -1106,6 +1572,7 @@ function addFood(f, q) {
 /* ================= Grocery ================= */
 function shopState() { return Object.assign({ days: 7, people: 1, opt: false, got: {}, from: TODAY }, store.get(sk("shop"), {})); }
 function buildGrocery(s) {
+  if (isTeam()) return teamGrocery(s);
   const tot = {}, out = {}, g = GROC[pf().cuisine || "eg"], sc = mealScale();
   for (let i = 0; i < s.days; i++) {
     const ds = addDays(s.from, i), rec = dayRec(ds), dn = dayNo(ds);
@@ -1167,6 +1634,7 @@ function vProgress() {
   const gw = parseFloat(String(p.goalW || "").replace(/[^\d.]/g, "")) || null;
   let h = `<div class="hello"><h1>تقدّمي</h1><p>كل حاجة محفوظة على الموبايل ده بس.</p></div>`;
   h += `<div class="card"><h3>سجّل النهارده</h3><div class="grid2" style="margin-top:8px">${[["weight", "الوزن (كجم)", ".1"], ["waist", "الوسط عند السرة (سم)", ".5"], ["sleep", "نمت كام ساعة", ".5"], ["steps", "خطوات", "100"]].map(([k, l, st]) => `<label class="muted" style="display:grid;gap:4px;font-size:.82rem">${l}<input type="number" inputmode="decimal" step="${st}" data-log="${k}" value="${esc(L[k] ?? "")}"></label>`).join("")}</div></div>`;
+  h += inbodyCard();
   const s = streak(), wks = days.filter(d => dayRec(d).workout?.end || dayRec(d).session).length;
   h += `<div class="sum"><div class="stat"><b>${s}</b><span>أيام ورا بعض 🔥</span></div><div class="stat"><b>${wks}</b><span>تمرين خلصته</span></div>
     <div class="stat"><b>${w.length ? w[w.length - 1][1] : "—"}</b><span>آخر وزن${w.length > 1 ? ` (${(w[w.length - 1][1] - w[0][1] > 0 ? "+" : "") + (w[w.length - 1][1] - w[0][1]).toFixed(1)})` : ""}</span></div><div class="stat"><b>${wa.length ? wa[wa.length - 1][1] : "—"}</b><span>الوسط سم</span></div></div>`;
@@ -1251,6 +1719,7 @@ function sysPrompt() {
 الأهداف اليومية: ${t.kcal} سعر، ${t.protein} جم بروتين، ${t.water} مل مية، ${t.steps} خطوة. الأكل ${p.cuisine === "sa" ? "سعودي" : "مصري"}.
 الأسبوع: ${[6, 0, 1, 2, 3, 4, 5].map(d => `${DOW_AR[d]} ${DAY_TYPES[p.week[d]].ar}`).join("، ")}. معاد الجيم ${p.time || "مش محدد"}.
 البرنامج: ${prog}.
+${p.mode === "team" ? teamSysPrompt() : ""}
 النهارده ${fmtDate(TODAY)}، يوم ${dayNo(TODAY)} في البرنامج، أسبوع ${weekNo(TODAY)}: أكل ${e.k} سعر و${e.p} جم بروتين (${food})، مية ${r.water || 0} مل.
 آخر 7 أيام:
 ${last7}`;
@@ -1345,6 +1814,7 @@ function settingsSheet() {
   return `<h2>${esc(p.name)}</h2>
     <div class="card"><h3>البروفايلات</h3>${profiles.map(x => `<div class="li"><span class="avatar" style="width:32px;height:32px;font-size:.9rem">${esc(x.name.charAt(0))}</span><div class="t"><b>${esc(x.name)}</b></div>${x.id === active ? `<span class="chip acc">إنت هنا</span>` : `<button type="button" class="btn sm" data-switch="${x.id}">افتح</button>`}</div>`).join("")}
       <button type="button" class="btn" data-open="newprofile" style="margin-top:8px">${ico("plus", 16)} بروفايل جديد</button></div>
+    <div class="card"><h3>نوع البرنامج</h3><p class="muted" style="margin:0 0 8px;font-size:.85rem">${p.mode === "team" ? "البرنامج المنظم: 4 أيام جيم + فيتنس بالـ Zones + أكل بالجرامات." : "برنامج Pulse العادي."}</p><button type="button" class="btn" data-team="${p.mode === "team" ? 0 : 1}">${p.mode === "team" ? "ارجع لبرنامج Pulse العادي" : "فعّل البرنامج المنظم"}</button></div>
     <div class="card"><h3>بياناتي وبرنامجي</h3><p class="muted" style="margin:0 0 8px">${p.height} سم · ${p.weight} كجم · ${GOALS[p.goal]?.ar} · ${LEVELS[p.level]?.ar}</p><button type="button" class="btn" data-open="edit">عدّل البيانات والأيام</button></div>
     <div class="card"><h3>أهدافي اليومية</h3><p class="muted" style="margin:0 0 8px;font-size:.85rem">محسوبة لوحدها (${tc.kcal} سعر، ${tc.protein} جم). غيّرها بس لو مدربك أو دكتورك قال رقم تاني.</p>
       <div class="grid3">${[["kcal", "سعرات"], ["protein", "بروتين جم"], ["water", "مية مل"]].map(([k, l]) => `<label class="muted" style="font-size:.8rem">${l}<input type="number" inputmode="numeric" data-ovr="${k}" value="${t[k]}"></label>`).join("")}</div>
@@ -1487,6 +1957,22 @@ document.addEventListener("click", ev => {
   if (ds.recent) { const f = recentFoods()[Number(ds.recent)]; addFood(f, 1); if ($("#scrim")) closeSheet(); keep(); return; }
   if (ds.delfood !== undefined) { upd(TODAY, r => { r.food = (r.food || []).filter((_, i) => i !== Number(ds.delfood)); }); keep(); return; }
   if (ds.ask) { closeSheet(); foodQuery = ""; sendChat(ds.ask); return; }
+  if (ds.team !== undefined) { activateTeam(ds.team === "1"); store.set(sk("teamAsk"), true); closeSheet(); tab = ds.team === "1" ? "train" : "today"; trainDate = TODAY; render(); window.scrollTo({ top: 0 }); if (ds.team === "1") toast("البرنامج المنظم اتفعّل"); return; }
+  if (b.id === "team-no") { store.set(sk("teamAsk"), true); keep(); return; }
+  if (ds.open === "keys") { sheet(keysSheet()); return; }
+  if (ds.open === "sched") { sheet(schedSheet()); return; }
+  if (ds.open === "zones") { sheet(zonesSheet()); return; }
+  if (ds.open === "inbody") { sheet(inbodySheet()); return; }
+  if (ds.talt) { const [m, i, j] = ds.talt.split("."); upd(TODAY, r => { r.tm = r.tm || {}; r.tm[m] = r.tm[m] || {}; r.tm[m][i] = Number(j); }); keep(); return; }
+  if (ds.tg) { const [m, i, a] = ds.tg.split("."), M = TEAM_MEALS.find(x => x.id === m), k = M.items[+i][+a].k;
+    sheet(`<h2>${esc(FD[k].n)}</h2><label class="muted" style="display:grid;gap:6px">الكمية بالجرام بعد الطبخ<input type="number" inputmode="numeric" id="tg-v" value="${itemGrams(M, +i, +a)}"></label><p class="muted" style="font-size:.85rem">التعديل ده بيتحفظ لكل الأيام. غيّره بس لو متفق عليه بعد الـ InBody.</p><div class="row2"><button type="button" class="btn primary" id="tg-save" data-k="${ds.tg}">احفظ</button>${pf().tdiet?.[ds.tg] ? `<button type="button" class="btn" id="tg-reset" data-k="${ds.tg}">رجّع الأصلي</button>` : ""}<button type="button" class="btn ghost" id="sheet-close">إلغاء</button></div>`); return; }
+  if (b.id === "tg-save" || b.id === "tg-reset") { const p = pf(); p.tdiet = p.tdiet || {}; const v = Math.round(Number($("#tg-v").value)); if (b.id === "tg-reset" || !(v > 0)) delete p.tdiet[b.dataset.k]; else p.tdiet[b.dataset.k] = v; savePf(p); closeSheet(); keep(); return; }
+  if (b.id === "ib-save") { const o = { d: $("#ib-d").value || TODAY }; ["w", "fat", "fatKg", "smm", "visc", "waist"].forEach(k => { const v = $("#ib-" + k).value; if (v !== "") o[k] = Number(v); });
+    if (!o.w) { $("#ib-err").textContent = "اكتب الوزن على الأقل"; return; } if (o.fat && !o.fatKg) o.fatKg = Math.round(o.w * o.fat) / 100;
+    const l = inbodies().filter(x => x.d !== o.d).concat(o).sort((a, b) => a.d.localeCompare(b.d)); store.set(sk("inbody"), l);
+    upd(o.d, r => { r.log = r.log || {}; r.log.weight = o.w; if (o.waist) r.log.waist = o.waist; }); closeSheet(); keep(); toast("اتسجّل. بص على التعديل المقترح"); return; }
+  if (b.id === "ib-apply") { const l = inbodies(), s = ibSuggest(l), p = pf(); p.override = Object.assign({}, p.override || {}, { kcal: s.kcal, protein: s.protein }); savePf(p); l[l.length - 1].applied = true; store.set(sk("inbody"), l); keep(); toast(`النظام بقى ${s.kcal} سعر و${s.protein} جم بروتين`); return; }
+  if (b.id === "free-take") { store.set(sk("free"), TODAY); keep(); toast("استمتع بيها 😋 وبكرة نكمّل"); return; }
   if (ds.open === "addfood") { foodQuery = ""; sheet(addFoodSheet()); setTimeout(() => $("#fq")?.focus(), 50); return; }
   if (ds.open === "weigh") { sheet(weighSheet()); return; }
   if (ds.open === "custom") { sheet(customSheet()); return; }
@@ -1536,6 +2022,7 @@ document.addEventListener("input", ev => {
   if (el.id === "fq") { foodQuery = el.value; const r = $("#fres"); if (r) r.innerHTML = foodResults(); return; }
   if (ds.ob) { OB.d[ds.ob] = el.type === "number" ? (el.value === "" ? "" : Number(el.value)) : el.value; return; }
   if (ds.log) { upd(TODAY, r => { r.log = r.log || {}; r.log[ds.log] = el.value; }); return; }
+  if (ds.maxhr !== undefined) { const p = pf(); const v = Number(el.value); if (v > 120 && v < 230) p.maxHR = v; else delete p.maxHR; savePf(p); return; }
   if (ds.cardio) { upd(ds.cardio, r => { r.log = r.log || {}; r.log.cardio = el.value; }); return; }
 });
 document.addEventListener("change", ev => {
